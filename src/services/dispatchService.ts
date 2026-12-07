@@ -33,7 +33,14 @@ import {
   commitBulkCollectRestore,
   planBulkCollectionWrites,
 } from '../lib/bulkCollect';
-import { DispatchRecord, BouncedRecord, SYSTEM_RATES, COMMISSION_RATE, SystemType, StaffType, ActiveChoice } from '../types';
+import { DispatchRecord, BouncedRecord, SystemType, StaffType, ActiveChoice } from '../types';
+import {
+  calculateDispatchMoney,
+  planNewTableRebalance,
+  TABLE_NEW_RULE_START_DATE,
+  usesNewTablePricing,
+  type DispatchMoney,
+} from '../lib/dispatchPricing';
 
 const COLLECTION_NAME = 'dispatches';
 const BOUNCED_COLLECTION = 'bounced_records';
@@ -699,112 +706,30 @@ export const deleteEstablishment = async (id: string) => {
   }
 };
 
-const calculateDispatchStats = (data: { startTime: any, endTime: any, systemType: SystemType, isBanti?: boolean, isNoBanti?: boolean, isRoundUp?: boolean, isRoundDownHalf?: boolean, isRoundDownFull?: boolean, extraFullUnits?: number, staffName: string, date: string, tip?: number }, existingRecords: DispatchRecord[]) => {
-  const start = data.startTime instanceof Date ? data.startTime : (data.startTime.toDate ? data.startTime.toDate() : new Date(data.startTime));
-  const end = data.endTime instanceof Date ? data.endTime : (data.endTime.toDate ? data.endTime.toDate() : new Date(data.endTime));
-  
-  const durationMs = end.getTime() - start.getTime();
-  const durationMinutes = Math.max(0, Math.floor(durationMs / 60000));
-  const fullHours = Math.floor(durationMinutes / 60);
-  const leftoverMinutes = durationMinutes % 60;
+const toFirestoreStats = (money: DispatchMoney) => ({
+  durationHours: money.durationHours,
+  totalAmount: money.totalAmount,
+  commission: money.commission,
+  staffPayment: money.staffPayment,
+  tip: money.tip,
+  date: money.date,
+  startTime: Timestamp.fromDate(money.startTime),
+  endTime: Timestamp.fromDate(money.endTime),
+});
 
-  let extraHours = 0;
-  let isFullHourEquivalent = false;
-
-  if (data.isRoundUp) {
-    if (leftoverMinutes > 0) {
-      extraHours = 1.0;
-      isFullHourEquivalent = true;
-    } else {
-      extraHours = 0.0;
-    }
-  } else if (data.isRoundDownFull) {
-    extraHours = -1.0;
-  } else if (data.isRoundDownHalf) {
-    extraHours = -0.5;
-  } else if (data.isBanti) {
-    extraHours = 0.5;
-  } else if (data.isNoBanti) {
-    extraHours = 0.0;
-  } else {
-    if (leftoverMinutes >= 40) {
-      extraHours = 1.0;
-      isFullHourEquivalent = true;
-    } else if (leftoverMinutes >= 20 && leftoverMinutes <= 34) {
-      extraHours = 0.5;
-    } else {
-      extraHours = 0.0;
-    }
-  }
-  
-  const baseEffectiveHours = fullHours + extraHours;
-  const extraFullUnits = Number(data.extraFullUnits || 0);
-  const effectiveHours = baseEffectiveHours + extraFullUnits;
-  
-  // Units for commission (each 0.5 or 1.0 extra counts as 1 unit)
-  const currentRecordUnits = fullHours + (extraHours > 0 ? 1 : 0) + extraFullUnits;
-
-  let totalAmount = 0;
-  let commission = 0;
-  let staffPayment = 0;
-
-  if (data.systemType === 'TABLE') {
-    totalAmount = effectiveHours * 50000;
-    
-    // Full hours (including rounded up ones) always 10k commission
-    const effectiveFullHours = fullHours + (isFullHourEquivalent ? 1 : 0) + extraFullUnits;
-    const fullHoursCommission = effectiveFullHours * 10000;
-    
-    // Bantis are summed and applied to the tiered table based on chronological order
-    // Sort existing records by startTime to ensure consistent tiered calculation
-    const sortedExisting = [...existingRecords].sort((a, b) => {
-      const aStart = a.startTime.toDate ? a.startTime.toDate().getTime() : new Date(a.startTime).getTime();
-      const bStart = b.startTime.toDate ? b.startTime.toDate().getTime() : new Date(b.startTime).getTime();
-      return aStart - bStart;
-    });
-
-    const previousBantis = sortedExisting
-      .filter(r => r.staffName === data.staffName && r.date === data.date)
-      .reduce((sum, r) => sum + (r.durationHours % 1 !== 0 ? 1 : 0), 0);
-    
-    const currentBantiCount = effectiveHours % 1 !== 0 ? 1 : 0;
-    const totalBantisToday = previousBantis + currentBantiCount;
-    
-    let bantiCommission = 0;
-    if (currentBantiCount > 0) {
-      const targetBantiProfit = 10000 + (totalBantisToday - 1) * 5000;
-      const previousBantiProfit = sortedExisting
-        .filter(r => r.staffName === data.staffName && r.date === data.date)
-        .reduce((sum, r) => {
-          const prevFullHours = Math.floor(r.durationHours || 0);
-          const prevCommission = r.commission || 0;
-          return sum + (prevCommission - (prevFullHours * 10000));
-        }, 0);
-      bantiCommission = targetBantiProfit - previousBantiProfit;
-    }
-    
-    commission = fullHoursCommission + bantiCommission;
-  } else {
-    const rate = SYSTEM_RATES[data.systemType];
-    totalAmount = effectiveHours * rate;
-    // For PUBLIC/HOPPER, commission is 10,000 per unit (full or banti)
-    commission = currentRecordUnits * 10000;
-  }
-
-  const tip = Number(data.tip || 0);
-  staffPayment = totalAmount - commission + tip;
-  
-  return {
-    durationHours: effectiveHours,
-    totalAmount,
-    commission,
-    staffPayment,
-    tip,
-    date: data.date,
-    startTime: Timestamp.fromDate(start),
-    endTime: Timestamp.fromDate(end),
-  };
+const calculateDispatchStats = (data: { id?: string, startTime: any, endTime: any, systemType: SystemType, isBanti?: boolean, isNoBanti?: boolean, isRoundUp?: boolean, isRoundDownHalf?: boolean, isRoundDownFull?: boolean, extraFullUnits?: number, staffName: string, date: string, tip?: number, durationHours?: number, commission?: number, totalAmount?: number, staffPayment?: number }, existingRecords: DispatchRecord[]) => {
+  return toFirestoreStats(calculateDispatchMoney(data, existingRecords));
 };
+
+const legacyStatsChanged = (
+  record: DispatchRecord,
+  stats: ReturnType<typeof calculateDispatchStats>,
+) => (
+  Math.abs(stats.durationHours - (record.durationHours || 0)) > 0.01 ||
+  stats.totalAmount !== record.totalAmount ||
+  stats.commission !== record.commission ||
+  stats.staffPayment !== record.staffPayment
+);
 
 export const syncStaffDailyStats = async (staffName: string, date: string) => {
   try {
@@ -817,19 +742,28 @@ export const syncStaffDailyStats = async (staffName: string, date: string) => {
     );
     const snapshot = await getDocs(q);
     const records = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as DispatchRecord));
-    
+
+    // 새 커피 규칙은 같은 날 기록의 수수료를 시간 기준으로 다시 나눈 뒤 한 번에 고친다.
+    // 12월 6일 이전 기록과 하퍼/퍼블릭은 이 배치에 넣지 않는다.
+    const newRulePatches = planNewTableRebalance(records).filter((patch) => {
+      const stored = records.find((record) => record.id === patch.id);
+      return !!stored && usesNewTablePricing(stored.date, stored.systemType) && stored.date >= TABLE_NEW_RULE_START_DATE;
+    });
+    if (newRulePatches.length > 0) {
+      const batch = writeBatch(db);
+      newRulePatches.forEach((patch) => {
+        batch.update(doc(db, COLLECTION_NAME, patch.id), toFirestoreStats(patch.money));
+      });
+      await batch.commit();
+    }
+
     for (let i = 0; i < records.length; i++) {
       const r = records[i];
+      if (usesNewTablePricing(r.date, r.systemType)) continue;
       const previousRecords = records.slice(0, i);
       const newStats = calculateDispatchStats(r as any, previousRecords);
-      
-      // Check if stats changed
-      if (
-        Math.abs(newStats.durationHours - (r.durationHours || 0)) > 0.01 ||
-        newStats.totalAmount !== r.totalAmount ||
-        newStats.commission !== r.commission ||
-        newStats.staffPayment !== r.staffPayment
-      ) {
+
+      if (legacyStatsChanged(r, newStats)) {
         await updateDoc(doc(db, COLLECTION_NAME, r.id!), newStats);
       }
     }
@@ -901,11 +835,17 @@ export const updateDispatch = async (id: string, data: Partial<DispatchRecord>) 
       data.systemType || 
       data.isBanti !== undefined || 
       data.isNoBanti !== undefined || 
+      data.isRoundUp !== undefined ||
+      data.isRoundDownHalf !== undefined ||
+      data.isRoundDownFull !== undefined ||
       data.extraFullUnits !== undefined ||
       data.staffName ||
       data.date ||
       data.tip !== undefined
     );
+
+    let previousStaffName: string | undefined;
+    let previousDate: string | undefined;
 
     if (needsSync) {
       const docRef = doc(db, COLLECTION_NAME, id);
@@ -914,6 +854,8 @@ export const updateDispatch = async (id: string, data: Partial<DispatchRecord>) 
         throw new Error('문서를 찾을 수 없습니다.');
       }
       const docData = docSnap.data() as DispatchRecord;
+      previousStaffName = docData.staffName;
+      previousDate = docData.date;
       
       const staffName = data.staffName || docData.staffName;
       const date = data.date || docData.date;
@@ -961,10 +903,20 @@ export const updateDispatch = async (id: string, data: Partial<DispatchRecord>) 
     }
     
     if (needsSync) {
-      const finalStaffName = data.staffName || (await getDoc(doc(db, COLLECTION_NAME, id))).data()?.staffName;
-      const finalDate = data.date || (await getDoc(doc(db, COLLECTION_NAME, id))).data()?.date;
+      const finalStaffName = data.staffName || previousStaffName;
+      const finalDate = data.date || previousDate;
       if (finalStaffName && finalDate) {
         await syncStaffDailyStats(finalStaffName, finalDate);
+      }
+      // 12월 7일 이후 커피 기록을 다른 직원/날짜로 옮기면 원래 날의 수수료도 다시 맞춘다.
+      // 12월 6일 이전 날은 여기서 다시 쓰지 않는다.
+      if (
+        previousStaffName &&
+        previousDate &&
+        previousDate >= TABLE_NEW_RULE_START_DATE &&
+        (previousStaffName !== finalStaffName || previousDate !== finalDate)
+      ) {
+        await syncStaffDailyStats(previousStaffName, previousDate);
       }
     }
   } catch (error) {
