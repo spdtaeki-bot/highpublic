@@ -1,0 +1,579 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  calculateDispatchMoney,
+  calculateLegacyDispatchMoney,
+  planNewTableRebalance,
+  repriceStaffDay,
+  tableFullTimeCommission,
+  tableHalfTimeCommission,
+  tableOfficeTake,
+  TABLE_NEW_RULE_START_DATE,
+  type DispatchPricingRecord,
+} from "./dispatchPricing";
+
+const NEW_DATE = TABLE_NEW_RULE_START_DATE;
+const OLD_DATE = "2026-12-06";
+
+function at(day: number, hour: number, minute: number): Date {
+  return new Date(2026, 11, day, hour, minute, 0, 0);
+}
+
+function record(
+  partial: Partial<DispatchPricingRecord> & {
+    start: Date;
+    minutes: number;
+    systemType?: DispatchPricingRecord["systemType"];
+    date?: string;
+  },
+): DispatchPricingRecord {
+  const { start, minutes, systemType, date, ...rest } = partial;
+  return {
+    id: rest.id,
+    staffName: rest.staffName || "커피 한가람",
+    date: date || NEW_DATE,
+    systemType: systemType || "TABLE",
+    startTime: start,
+    endTime: new Date(start.getTime() + minutes * 60000),
+    ...rest,
+  };
+}
+
+function sumMoney(records: DispatchPricingRecord[]) {
+  const priced = repriceStaffDay(records);
+  return priced.reduce(
+    (sum, money) => ({
+      total: sum.total + money.totalAmount,
+      office: sum.office + money.commission,
+      staff: sum.staff + money.staffPayment,
+    }),
+    { total: 0, office: 0, staff: 0 },
+  );
+}
+
+test("출근비와 정타임·반타임 수수료 표", () => {
+  assert.equal(tableFullTimeCommission(0), 0);
+  assert.equal(tableFullTimeCommission(1), 20000);
+  assert.equal(tableFullTimeCommission(2), 25000);
+  assert.equal(tableFullTimeCommission(3), 30000);
+  assert.equal(tableFullTimeCommission(5), 50000);
+
+  assert.equal(tableHalfTimeCommission(0), 0);
+  assert.equal(tableHalfTimeCommission(1), 10000);
+  assert.equal(tableHalfTimeCommission(2), 15000);
+  assert.equal(tableHalfTimeCommission(3), 20000);
+  assert.equal(tableHalfTimeCommission(4), 30000);
+  assert.equal(tableHalfTimeCommission(5), 35000);
+  assert.equal(tableHalfTimeCommission(6), 40000);
+  assert.equal(tableHalfTimeCommission(7), 45000);
+  assert.equal(tableHalfTimeCommission(8), 50000);
+
+  assert.equal(tableOfficeTake(1, 0, true), 30000);
+  assert.equal(tableOfficeTake(2, 0, true), 35000);
+  assert.equal(tableOfficeTake(3, 0, true), 40000);
+  assert.equal(tableOfficeTake(3, 2, true), 55000);
+  assert.equal(tableOfficeTake(0, 1, true), 20000);
+  assert.equal(tableOfficeTake(0, 0, false), 0);
+});
+
+test("정타임 1만: 매출 6만, 사무실 3만, 직원 3만", () => {
+  const money = calculateDispatchMoney(
+    record({ id: "a", start: at(7, 19, 0), minutes: 60 }),
+    [],
+  );
+  assert.equal(money.durationHours, 1);
+  assert.equal(money.totalAmount, 60000);
+  assert.equal(money.commission, 30000);
+  assert.equal(money.staffPayment, 30000);
+});
+
+test("정타임 2: 매출 12만, 사무실 3.5만, 직원 8.5만", () => {
+  const asOneRecord = calculateDispatchMoney(
+    record({ id: "two", start: at(7, 19, 0), minutes: 120 }),
+    [],
+  );
+  assert.equal(asOneRecord.totalAmount, 120000);
+  assert.equal(asOneRecord.commission, 35000);
+  assert.equal(asOneRecord.staffPayment, 85000);
+
+  const twoRecords = [
+    record({ id: "a", start: at(7, 19, 0), minutes: 60 }),
+    record({ id: "b", start: at(7, 21, 0), minutes: 60 }),
+  ];
+  assert.deepEqual(sumMoney(twoRecords), {
+    total: 120000,
+    office: 35000,
+    staff: 85000,
+  });
+  const priced = repriceStaffDay(twoRecords);
+  assert.deepEqual(
+    priced.map((money) => money.commission),
+    [30000, 5000],
+  );
+  assert.deepEqual(
+    priced.map((money) => money.staffPayment),
+    [30000, 55000],
+  );
+});
+
+test("정타임 3: 매출 18만, 사무실 4만, 직원 14만", () => {
+  const money = calculateDispatchMoney(
+    record({ id: "three", start: at(7, 19, 0), minutes: 180 }),
+    [],
+  );
+  assert.equal(money.totalAmount, 180000);
+  assert.equal(money.commission, 40000);
+  assert.equal(money.staffPayment, 140000);
+
+  const three = [
+    record({ id: "a", start: at(7, 19, 0), minutes: 60 }),
+    record({ id: "b", start: at(7, 20, 30), minutes: 60 }),
+    record({ id: "c", start: at(7, 22, 0), minutes: 60 }),
+  ];
+  assert.deepEqual(sumMoney(three), {
+    total: 180000,
+    office: 40000,
+    staff: 140000,
+  });
+});
+
+test("정타임 3 + 반2: 매출 24만, 사무실 5.5만, 직원 18.5만", () => {
+  const records = [
+    record({ id: "f1", start: at(7, 19, 0), minutes: 60 }),
+    record({ id: "f2", start: at(7, 20, 10), minutes: 60 }),
+    record({ id: "f3", start: at(7, 21, 20), minutes: 60 }),
+    record({ id: "h1", start: at(7, 23, 0), minutes: 30 }),
+    record({ id: "h2", start: at(8, 0, 30), minutes: 30 }),
+  ];
+  assert.deepEqual(sumMoney(records), {
+    total: 240000,
+    office: 55000,
+    staff: 185000,
+  });
+
+  const halvesFirst = [
+    record({ id: "h1", start: at(7, 19, 0), minutes: 30 }),
+    record({ id: "h2", start: at(7, 20, 0), minutes: 30 }),
+    record({ id: "f1", start: at(7, 21, 0), minutes: 180 }),
+  ];
+  assert.deepEqual(sumMoney(halvesFirst), {
+    total: 240000,
+    office: 55000,
+    staff: 185000,
+  });
+});
+
+test("반타임 1만: 매출 3만, 사무실 2만, 직원 1만", () => {
+  const money = calculateDispatchMoney(
+    record({ id: "half", start: at(7, 19, 0), minutes: 30 }),
+    [],
+  );
+  assert.equal(money.durationHours, 0.5);
+  assert.equal(money.totalAmount, 30000);
+  assert.equal(money.commission, 20000);
+  assert.equal(money.staffPayment, 10000);
+});
+
+test("팁은 사무실 수수료에 포함되지 않고 직원 지급액에만 더한다", () => {
+  const money = calculateDispatchMoney(
+    record({ id: "tip", start: at(7, 19, 0), minutes: 60, tip: 5000 }),
+    [],
+  );
+  assert.equal(money.totalAmount, 60000);
+  assert.equal(money.commission, 30000);
+  assert.equal(money.staffPayment, 35000);
+  assert.equal(money.tip, 5000);
+});
+
+test("먼저 저장된 정타임 앞에 기록을 끼우면 시간순으로 수수료를 다시 나눈다", () => {
+  const later = record({
+    id: "later",
+    start: at(7, 22, 0),
+    minutes: 60,
+    totalAmount: 60000,
+    commission: 30000,
+    staffPayment: 30000,
+    durationHours: 1,
+  });
+  const earlier = record({ id: "earlier", start: at(7, 19, 0), minutes: 60 });
+  const incoming = calculateDispatchMoney(earlier, [later]);
+  assert.equal(incoming.commission, 30000);
+  assert.equal(incoming.staffPayment, 30000);
+
+  const day = repriceStaffDay([earlier, later]);
+  assert.deepEqual(
+    day.map((money) => money.commission),
+    [30000, 5000],
+  );
+  assert.deepEqual(sumMoney([earlier, later]), {
+    total: 120000,
+    office: 35000,
+    staff: 85000,
+  });
+});
+
+test("앞 기록을 지우면 남은 기록이 그날 정타임 1 금액으로 다시 맞춰진다", () => {
+  const survivor = record({
+    id: "survivor",
+    start: at(7, 22, 0),
+    minutes: 60,
+    durationHours: 1,
+    totalAmount: 60000,
+    commission: 5000,
+    staffPayment: 55000,
+  });
+  const patches = planNewTableRebalance([survivor]);
+  assert.equal(patches.length, 1);
+  assert.equal(patches[0].id, "survivor");
+  assert.equal(patches[0].money.totalAmount, 60000);
+  assert.equal(patches[0].money.commission, 30000);
+  assert.equal(patches[0].money.staffPayment, 30000);
+});
+
+test("이미 맞는 뒷 기록은 다시 쓰지 않고, 틀린 기록만 고친다", () => {
+  const first = record({
+    id: "first",
+    start: at(7, 19, 0),
+    minutes: 60,
+    durationHours: 1,
+    totalAmount: 60000,
+    commission: 30000,
+    staffPayment: 30000,
+  });
+  const second = record({
+    id: "second",
+    start: at(7, 21, 0),
+    minutes: 60,
+    durationHours: 1,
+    totalAmount: 50000,
+    commission: 10000,
+    staffPayment: 40000,
+  });
+  const patches = planNewTableRebalance([first, second]);
+  assert.deepEqual(
+    patches.map((patch) => patch.id),
+    ["second"],
+  );
+  assert.equal(patches[0].money.commission, 5000);
+  assert.equal(patches[0].money.totalAmount, 60000);
+  assert.equal(patches[0].money.staffPayment, 55000);
+});
+
+test("진행중 기록만 있을 때는 출근비를 빼지 않고, 짧게 끝나고 시간이 없으면 출근비 1만만 뺀다", () => {
+  const ongoing = calculateDispatchMoney(
+    record({ id: "open", start: at(7, 19, 0), minutes: 0 }),
+    [],
+  );
+  assert.equal(ongoing.durationHours, 0);
+  assert.equal(ongoing.totalAmount, 0);
+  assert.equal(ongoing.commission, 0);
+  assert.equal(ongoing.staffPayment, 0);
+
+  const shortVisit = calculateDispatchMoney(
+    record({ id: "short", start: at(7, 19, 0), minutes: 10 }),
+    [],
+  );
+  assert.equal(shortVisit.durationHours, 0);
+  assert.equal(shortVisit.totalAmount, 0);
+  assert.equal(shortVisit.commission, 10000);
+  assert.equal(shortVisit.staffPayment, -10000);
+
+  const finishedAfterOngoing = repriceStaffDay([
+    record({ id: "open", start: at(7, 19, 0), minutes: 0 }),
+    record({ id: "done", start: at(7, 20, 0), minutes: 60 }),
+  ]);
+  assert.equal(finishedAfterOngoing[0].commission, 0);
+  assert.equal(finishedAfterOngoing[0].staffPayment, 0);
+  assert.equal(finishedAfterOngoing[1].commission, 30000);
+  assert.equal(finishedAfterOngoing[1].staffPayment, 30000);
+});
+
+test("반타임 판정 구간은 그대로이고 12월 7일 이후 금액만 바뀐다", () => {
+  const autoHalf = calculateDispatchMoney(
+    record({ id: "auto-half", start: at(7, 19, 0), minutes: 90 }),
+    [],
+  );
+  assert.equal(autoHalf.durationHours, 1.5);
+  assert.equal(autoHalf.totalAmount, 90000);
+  assert.equal(autoHalf.commission, 40000);
+  assert.equal(autoHalf.staffPayment, 50000);
+
+  const roundedUp = calculateDispatchMoney(
+    record({ id: "up", start: at(7, 19, 0), minutes: 90, isRoundUp: true }),
+    [],
+  );
+  assert.equal(roundedUp.durationHours, 2);
+  assert.equal(roundedUp.totalAmount, 120000);
+  assert.equal(roundedUp.commission, 35000);
+  assert.equal(roundedUp.staffPayment, 85000);
+
+  const noHalf = calculateDispatchMoney(
+    record({ id: "no", start: at(7, 19, 0), minutes: 90, isNoBanti: true }),
+    [],
+  );
+  assert.equal(noHalf.durationHours, 1);
+  assert.equal(noHalf.totalAmount, 60000);
+  assert.equal(noHalf.commission, 30000);
+
+  const gap = calculateDispatchMoney(
+    record({ id: "gap", start: at(7, 19, 0), minutes: 95 }),
+    [],
+  );
+  assert.equal(gap.durationHours, 1);
+  assert.equal(gap.totalAmount, 60000);
+  assert.equal(gap.commission, 30000);
+
+  const forcedHalf = calculateDispatchMoney(
+    record({ id: "force", start: at(7, 19, 0), minutes: 95, isBanti: true }),
+    [],
+  );
+  assert.equal(forcedHalf.durationHours, 1.5);
+  assert.equal(forcedHalf.totalAmount, 90000);
+});
+
+test("2026-12-06 커피는 시간당 5만, 정타임 수수료 1만, 반타임은 기존 누적 차액이다", () => {
+  const oneHour = calculateDispatchMoney(
+    record({ id: "old-full", date: OLD_DATE, start: at(6, 19, 0), minutes: 60 }),
+    [],
+  );
+  assert.equal(oneHour.totalAmount, 50000);
+  assert.equal(oneHour.commission, 10000);
+  assert.equal(oneHour.staffPayment, 40000);
+
+  const firstHalf = record({
+    id: "old-half-1",
+    date: OLD_DATE,
+    start: at(6, 19, 0),
+    minutes: 30,
+    durationHours: 0.5,
+    totalAmount: 25000,
+    commission: 10000,
+    staffPayment: 15000,
+  });
+  const secondHalf = record({
+    id: "old-half-2",
+    date: OLD_DATE,
+    start: at(6, 21, 0),
+    minutes: 30,
+  });
+  const secondMoney = calculateLegacyDispatchMoney(secondHalf, [firstHalf]);
+  assert.equal(secondMoney.totalAmount, 25000);
+  assert.equal(secondMoney.commission, 5000);
+  assert.equal(secondMoney.staffPayment, 20000);
+
+  const repriced = repriceStaffDay([firstHalf, secondHalf]);
+  assert.equal(repriced[0].totalAmount, 25000);
+  assert.equal(repriced[0].commission, 10000);
+  assert.equal(repriced[1].commission, 5000);
+  assert.deepEqual(planNewTableRebalance([firstHalf, secondHalf]), []);
+});
+
+test("12월 6일 계산은 뒤에 있는 기록도 이전 반타임으로 센다", () => {
+  const later = record({
+    id: "later-half",
+    date: OLD_DATE,
+    start: at(6, 23, 0),
+    minutes: 30,
+    durationHours: 0.5,
+    commission: 10000,
+    totalAmount: 25000,
+    staffPayment: 15000,
+  });
+  const earlier = record({
+    id: "earlier-half",
+    date: OLD_DATE,
+    start: at(6, 19, 0),
+    minutes: 30,
+  });
+  const money = calculateDispatchMoney(earlier, [later]);
+  assert.equal(money.totalAmount, 25000);
+  assert.equal(money.commission, 5000);
+  assert.equal(money.staffPayment, 20000);
+});
+
+test("12월 6일 커피의 올림·반티 해제·35분·내림은 기존 금액이다", () => {
+  const roundedUp = calculateLegacyDispatchMoney(
+    record({
+      id: "up",
+      date: OLD_DATE,
+      start: at(6, 19, 0),
+      minutes: 90,
+      isRoundUp: true,
+    }),
+    [],
+  );
+  assert.equal(roundedUp.durationHours, 2);
+  assert.equal(roundedUp.totalAmount, 100000);
+  assert.equal(roundedUp.commission, 20000);
+  assert.equal(roundedUp.staffPayment, 80000);
+
+  const noHalf = calculateLegacyDispatchMoney(
+    record({
+      id: "no",
+      date: OLD_DATE,
+      start: at(6, 19, 0),
+      minutes: 90,
+      isNoBanti: true,
+    }),
+    [],
+  );
+  assert.equal(noHalf.durationHours, 1);
+  assert.equal(noHalf.totalAmount, 50000);
+  assert.equal(noHalf.commission, 10000);
+
+  const gap = calculateLegacyDispatchMoney(
+    record({ id: "gap", date: OLD_DATE, start: at(6, 19, 0), minutes: 95 }),
+    [],
+  );
+  assert.equal(gap.durationHours, 1);
+  assert.equal(gap.totalAmount, 50000);
+  assert.equal(gap.commission, 10000);
+
+  const downHalf = calculateLegacyDispatchMoney(
+    record({
+      id: "down-half",
+      date: OLD_DATE,
+      start: at(6, 19, 0),
+      minutes: 90,
+      isRoundDownHalf: true,
+    }),
+    [],
+  );
+  assert.equal(downHalf.durationHours, 0.5);
+  assert.equal(downHalf.totalAmount, 25000);
+  assert.equal(downHalf.commission, 20000);
+  assert.equal(downHalf.staffPayment, 5000);
+
+  const downFull = calculateLegacyDispatchMoney(
+    record({
+      id: "down-full",
+      date: OLD_DATE,
+      start: at(6, 19, 0),
+      minutes: 90,
+      isRoundDownFull: true,
+    }),
+    [],
+  );
+  assert.equal(downFull.durationHours, 0);
+  assert.equal(downFull.totalAmount, 0);
+  assert.equal(downFull.commission, 10000);
+  assert.equal(downFull.staffPayment, -10000);
+
+  const extra = calculateLegacyDispatchMoney(
+    record({
+      id: "extra",
+      date: OLD_DATE,
+      start: at(6, 19, 0),
+      minutes: 60,
+      extraFullUnits: 1,
+    }),
+    [],
+  );
+  assert.equal(extra.durationHours, 2);
+  assert.equal(extra.totalAmount, 100000);
+  assert.equal(extra.commission, 20000);
+  assert.equal(extra.staffPayment, 80000);
+});
+
+test("하퍼와 퍼블릭은 12월 7일 전후에도 금액이 같다", () => {
+  for (const date of [OLD_DATE, NEW_DATE]) {
+    const hopper = calculateDispatchMoney(
+      record({
+        id: `hopper-${date}`,
+        date,
+        systemType: "HOPPER",
+        staffName: "하퍼 요셉",
+        start: at(date === OLD_DATE ? 6 : 7, 19, 0),
+        minutes: 60,
+      }),
+      [],
+    );
+    assert.equal(hopper.totalAmount, 100000);
+    assert.equal(hopper.commission, 10000);
+    assert.equal(hopper.staffPayment, 90000);
+
+    const hopperHalf = calculateDispatchMoney(
+      record({
+        id: `hopper-half-${date}`,
+        date,
+        systemType: "HOPPER",
+        staffName: "하퍼 요셉",
+        start: at(date === OLD_DATE ? 6 : 7, 21, 0),
+        minutes: 30,
+      }),
+      [],
+    );
+    assert.equal(hopperHalf.totalAmount, 50000);
+    assert.equal(hopperHalf.commission, 10000);
+    assert.equal(hopperHalf.staffPayment, 40000);
+
+    const publicHour = calculateDispatchMoney(
+      record({
+        id: `public-${date}`,
+        date,
+        systemType: "PUBLIC",
+        staffName: "퍼블릭 민서",
+        start: at(date === OLD_DATE ? 6 : 7, 19, 0),
+        minutes: 60,
+      }),
+      [],
+    );
+    assert.equal(publicHour.totalAmount, 80000);
+    assert.equal(publicHour.commission, 10000);
+    assert.equal(publicHour.staffPayment, 70000);
+  }
+});
+
+test("같은 날 하퍼 기록은 커피 수수료에 끼지 않고 자기 금액을 유지한다", () => {
+  const hopper = record({
+    id: "hopper",
+    systemType: "HOPPER",
+    staffName: "커피 한가람",
+    start: at(7, 19, 0),
+    minutes: 60,
+    durationHours: 1,
+    totalAmount: 100000,
+    commission: 10000,
+    staffPayment: 90000,
+  });
+  const table = record({
+    id: "table",
+    start: at(7, 21, 0),
+    minutes: 60,
+    durationHours: 1,
+    totalAmount: 50000,
+    commission: 10000,
+    staffPayment: 40000,
+  });
+  const priced = repriceStaffDay([hopper, table]);
+  assert.equal(priced[0].totalAmount, 100000);
+  assert.equal(priced[0].commission, 10000);
+  assert.equal(priced[0].staffPayment, 90000);
+  assert.equal(priced[1].totalAmount, 60000);
+  assert.equal(priced[1].commission, 30000);
+  assert.equal(priced[1].staffPayment, 30000);
+
+  const patches = planNewTableRebalance([hopper, table]);
+  assert.deepEqual(
+    patches.map((patch) => patch.id),
+    ["table"],
+  );
+});
+
+test("12월 6일 커피 기록은 저장 금액이 새 규칙과 달라도 수정 대상이 아니다", () => {
+  const oldRecord = record({
+    id: "frozen",
+    date: OLD_DATE,
+    start: at(6, 19, 0),
+    minutes: 60,
+    durationHours: 1,
+    totalAmount: 50000,
+    commission: 10000,
+    staffPayment: 40000,
+  });
+  assert.deepEqual(planNewTableRebalance([oldRecord]), []);
+  const money = calculateDispatchMoney(oldRecord, []);
+  assert.equal(money.totalAmount, 50000);
+  assert.equal(money.commission, 10000);
+  assert.equal(money.staffPayment, 40000);
+});

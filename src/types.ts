@@ -105,6 +105,8 @@ export interface Attendance {
   uid: string;
 }
 
+// TABLE 50000은 2026-12-06까지의 커피 시간당 단가다.
+// 2026-12-07부터는 src/lib/dispatchPricing.ts 의 TABLE_NEW_RULE_START_DATE 규칙을 쓴다.
 export const SYSTEM_RATES: Record<SystemType, number> = {
   TABLE: 50000,
   PUBLIC: 80000,
