@@ -74,6 +74,7 @@ export function ChoiceActionModal({
     () => initialTime || format(new Date(), "HH:mm"),
   );
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -133,6 +134,7 @@ export function ChoiceActionModal({
   useEffect(() => {
     if (!isOpen) {
       timeTouchedRef.current = false;
+      submittingRef.current = false;
       return;
     }
     // currentTime은 화면이 꺼지면 과거로 남을 수 있어 기본값으로 쓰지 않는다.
@@ -195,6 +197,7 @@ export function ChoiceActionModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     const trimmedEst = establishmentName.trim();
     if (!trimmedEst) {
       setError("가게명을 입력해주세요.");
@@ -208,18 +211,19 @@ export function ChoiceActionModal({
       return;
     }
 
+    submittingRef.current = true;
     setIsSubmitting(true);
     setError(null);
     try {
       await onConfirm(trimmedEst, trimmedTime);
       onClose();
     } catch (err: any) {
+      submittingRef.current = false;
+      setIsSubmitting(false);
       console.error(`${isProgress ? "진행" : "튕김"} 처리 오류:`, err);
       setError(
         err?.message || `${isProgress ? "진행" : "튕김"} 처리 중 오류가 발생했습니다.`,
       );
-    } finally {
-      setIsSubmitting(false);
     }
   };
 

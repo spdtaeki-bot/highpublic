@@ -173,4 +173,84 @@ test("진행/튕김 시간은 멈춘 currentTime이 아니라 지금 시각이�
     restore();
   }
 });
+
+test("진행 완료는 확인이 끝나기 전에 다시 눌러도 한 번만 전달한다", async () => {
+  const restore = freezeNow(NOW);
+  let calls = 0;
+  let release: () => void = () => {};
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let view: { host: HTMLElement; unmount: () => Promise<void> } | undefined;
+  try {
+    view = await render(
+      <ChoiceActionModal
+        isOpen
+        mode="PROGRESS"
+        onClose={() => {}}
+        staffNames={["하퍼"]}
+        initialEstablishmentName="미술관"
+        onConfirm={() => {
+          calls += 1;
+          return pending;
+        }}
+      />,
+    );
+    const button = buttonByText(view.host, "진행 완료");
+    await act(async () => {
+      button.click();
+      button.click();
+    });
+    assert.equal(calls, 1);
+    await act(async () => {
+      release();
+      await pending;
+    });
+  } finally {
+    await view?.unmount();
+    restore();
+  }
+});
+
+test("초이스 시작은 확인이 끝나기 전에 다시 눌러도 한 번만 전달한다", async () => {
+  const restore = freezeNow(NOW);
+  let calls = 0;
+  let release: () => void = () => {};
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let view: { host: HTMLElement; unmount: () => Promise<void> } | undefined;
+  try {
+    view = await render(
+      <ChoiceSetupModal
+        isOpen
+        onClose={() => {}}
+        staffNames={["하퍼"]}
+        establishments={["미술관"]}
+        onConfirm={() => {
+          calls += 1;
+          return pending;
+        }}
+      />,
+    );
+    const input = view.host.querySelector<HTMLInputElement>('input[type="text"]');
+    assert.ok(input);
+    await act(async () => {
+      setInputValue(input, "미술관");
+    });
+    const button = buttonByText(view.host, "초이스 시작");
+    await act(async () => {
+      button.click();
+      button.click();
+    });
+    assert.equal(calls, 1);
+    await act(async () => {
+      release();
+      await pending;
+    });
+  } finally {
+    await view?.unmount();
+    restore();
+  }
+});
 });
