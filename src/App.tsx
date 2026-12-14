@@ -74,6 +74,11 @@ import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 import { Timestamp, deleteField } from "firebase/firestore";
 import {
+  applyChoiceRemoval,
+  applyChoiceUpsert,
+  restoreChoiceKeys,
+} from "./lib/activeChoiceWrite";
+import {
   DispatchRecord,
   SystemType,
   PaymentMethod,
@@ -566,6 +571,9 @@ export default function App() {
     }
     return format(now, "yyyy-MM-dd");
   });
+  const choiceWriteLockRef = useRef(new Set<string>());
+  const selectedDateRef = useRef(selectedDate);
+  selectedDateRef.current = selectedDate;
 
   const weeklyAttendanceMap = useMemo(() => {
     const map: Record<string, Set<string>> = {};
@@ -1377,68 +1385,121 @@ export default function App() {
     }
   };
 
-  const handleConfirmChoiceActionModal = async (
+  const CHOICE_ACTION_BUSY_MESSAGE =
+    "이전 요청을 처리하는 중입니다. 잠시 후 다시 시도해주세요.";
+
+  const acquireChoiceLock = (names: string[]) => {
+    const unique = Array.from(new Set(names));
+    const lock = choiceWriteLockRef.current;
+    if (unique.some((name) => lock.has(name))) return false;
+    unique.forEach((name) => lock.add(name));
+    return true;
+  };
+
+  const releaseChoiceLock = (names: string[]) => {
+    names.forEach((name) => choiceWriteLockRef.current.delete(name));
+  };
+
+  const beginChoiceEdit = (
+    keys: string[],
+    dateAtAction: string,
+    apply: (current: Record<string, ActiveChoice>) => Record<string, ActiveChoice>,
+  ) => {
+    const previous = rawActiveChoices;
+    setRawActiveChoices((current) => apply(current));
+    return () => {
+      if (selectedDateRef.current !== dateAtAction) return;
+      setRawActiveChoices((current) => restoreChoiceKeys(current, previous, keys));
+    };
+  };
+
+  const handleConfirmChoiceActionModal = (
     establishmentName: string,
     timeStr: string,
   ) => {
     if (!choiceActionModalConfig) return;
     const { mode, staffNames } = choiceActionModalConfig;
+    const dateAtAction = selectedDate;
+    if (!acquireChoiceLock(staffNames)) {
+      throw new Error(CHOICE_ACTION_BUSY_MESSAGE);
+    }
 
-    try {
-      if (mode === "PROGRESS") {
-        const [h, m] = timeStr.split(":").map(Number);
-        const baseDate = parseISO(selectedDate);
-        const start =
-          h < 18
-            ? addMinutes(baseDate, 24 * 60 + h * 60 + m)
-            : addMinutes(baseDate, h * 60 + m);
+    if (mode === "PROGRESS") {
+      const [h, m] = timeStr.split(":").map(Number);
+      const baseDate = parseISO(dateAtAction);
+      const start =
+        h < 18
+          ? addMinutes(baseDate, 24 * 60 + h * 60 + m)
+          : addMinutes(baseDate, h * 60 + m);
 
-        const clockedStaffNames = staffNames.filter((name) =>
-          isStaffClockedIn(name),
-        );
-        const skippedStaffNames = staffNames.filter(
-          (name) => !isStaffClockedIn(name),
-        );
-        if (skippedStaffNames.length > 0) {
+      const clockedStaffNames = staffNames.filter((name) =>
+        isStaffClockedIn(name),
+      );
+      const skippedStaffNames = staffNames.filter(
+        (name) => !isStaffClockedIn(name),
+      );
+      if (skippedStaffNames.length > 0) {
+        setAlertConfig({
+          message: `${skippedStaffNames.join(", ")}은(는) 출근 등록이 되어 있지 않아 진행 기록에서 제외했습니다.`,
+        });
+      }
+      if (clockedStaffNames.length === 0) {
+        releaseChoiceLock(staffNames);
+        return;
+      }
+
+      const rollback = beginChoiceEdit(staffNames, dateAtAction, (current) =>
+        applyChoiceRemoval(current, staffNames),
+      );
+      void (async () => {
+        try {
+          const addPromises: Promise<any>[] = [];
+          for (const staffName of clockedStaffNames) {
+            const s = staff.find((st) => st.name === staffName);
+            const systemType: SystemType = s
+              ? s.type === "COFFEE"
+                ? "TABLE"
+                : s.type === "PUBLIC"
+                  ? "PUBLIC"
+                  : "HOPPER"
+              : "HOPPER";
+
+            addPromises.push(
+              addDispatch({
+                staffName,
+                establishmentName,
+                systemType,
+                startTime: start,
+                endTime: start, // ongoing dispatch
+                paymentMethod: "UNPAID",
+                isBanti: s?.isBanti || false,
+                isNoBanti: s?.isNoBanti || false,
+                tip: s?.defaultTip || 0,
+                date: dateAtAction,
+                wasUnpaid: true,
+              }),
+            );
+          }
+          await Promise.all(addPromises);
+          await removeActiveChoicesMultiple(dateAtAction, staffNames);
+        } catch (error) {
+          console.error("진행 처리 오류:", error);
+          rollback();
           setAlertConfig({
-            message: `${skippedStaffNames.join(", ")}은(는) 출근 등록이 되어 있지 않아 진행 기록에서 제외했습니다.`,
+            message: "초이스 진행 처리 중 오류가 발생했습니다.",
           });
+        } finally {
+          releaseChoiceLock(staffNames);
         }
-        if (clockedStaffNames.length === 0) return;
+      })();
+      return;
+    }
 
-        const addPromises: Promise<any>[] = [];
-        for (const staffName of clockedStaffNames) {
-          const s = staff.find((st) => st.name === staffName);
-          const systemType: SystemType = s
-            ? s.type === "COFFEE"
-              ? "TABLE"
-              : s.type === "PUBLIC"
-                ? "PUBLIC"
-                : "HOPPER"
-            : "HOPPER";
-
-          addPromises.push(
-            addDispatch({
-              staffName,
-              establishmentName,
-              systemType,
-              startTime: start,
-              endTime: start, // ongoing dispatch
-              paymentMethod: "UNPAID",
-              isBanti: s?.isBanti || false,
-              isNoBanti: s?.isNoBanti || false,
-              tip: s?.defaultTip || 0,
-              date: selectedDate,
-              wasUnpaid: true,
-            }),
-          );
-        }
-        await Promise.all(addPromises);
-
-        // Remove from active choices
-        await removeActiveChoicesMultiple(selectedDate, staffNames);
-      } else {
-        // BOUNCE
+    const rollback = beginChoiceEdit(staffNames, dateAtAction, (current) =>
+      applyChoiceRemoval(current, staffNames),
+    );
+    void (async () => {
+      try {
         const bouncePromises: Promise<any>[] = [];
         for (const staffName of staffNames) {
           bouncePromises.push(
@@ -1446,21 +1507,22 @@ export default function App() {
               staffName,
               establishmentName,
               time: timeStr,
-              date: selectedDate,
+              date: dateAtAction,
             }),
           );
         }
         await Promise.all(bouncePromises);
-
-        // Remove from active choices, returning staff to waiting state
-        await removeActiveChoicesMultiple(selectedDate, staffNames);
+        await removeActiveChoicesMultiple(dateAtAction, staffNames);
+      } catch (error) {
+        console.error("튕김 처리 오류:", error);
+        rollback();
+        setAlertConfig({
+          message: "초이스 튕김 처리 중 오류가 발생했습니다.",
+        });
+      } finally {
+        releaseChoiceLock(staffNames);
       }
-    } catch (error) {
-      console.error(`${mode === "PROGRESS" ? "진행" : "튕김"} 처리 오류:`, error);
-      setAlertConfig({
-        message: `${mode === "PROGRESS" ? "초이스 진행" : "초이스 튕김"} 처리 중 오류가 발생했습니다.`,
-      });
-    }
+    })();
   };
 
   const handleConfirmBounceModal = async (
@@ -1512,23 +1574,42 @@ export default function App() {
     setIsChoiceModalOpen(true);
   };
 
-  const handleConfirmChoiceModal = async (
+  const handleConfirmChoiceModal = (
     establishmentName: string,
     choiceTime: string,
   ) => {
-    try {
-      await setActiveChoicesMultiple(
-        selectedDate,
-        choiceModalStaff,
-        establishmentName,
-        choiceTime,
-      );
-      setIsChoiceModalOpen(false);
-      setChoiceModalStaff([]);
-    } catch (error) {
-      console.error("초이스 설정 오류:", error);
-      setAlertConfig({ message: "초이스 설정 중 오류가 발생했습니다." });
+    const names = choiceModalStaff;
+    if (names.length === 0) return;
+    if (!acquireChoiceLock(names)) {
+      throw new Error(CHOICE_ACTION_BUSY_MESSAGE);
     }
+    const dateAtAction = selectedDate;
+    const nextChoice: ActiveChoice = {
+      establishmentName,
+      choiceTime,
+      createdAt: Timestamp.now(),
+    };
+    const rollback = beginChoiceEdit(names, dateAtAction, (current) =>
+      applyChoiceUpsert(current, names, nextChoice),
+    );
+    setIsChoiceModalOpen(false);
+    setChoiceModalStaff([]);
+    void (async () => {
+      try {
+        await setActiveChoicesMultiple(
+          dateAtAction,
+          names,
+          establishmentName,
+          choiceTime,
+        );
+      } catch (error) {
+        console.error("초이스 설정 오류:", error);
+        rollback();
+        setAlertConfig({ message: "초이스 설정 중 오류가 발생했습니다." });
+      } finally {
+        releaseChoiceLock(names);
+      }
+    })();
   };
 
   const handleProgressFromChoice = async (
@@ -1545,7 +1626,7 @@ export default function App() {
     handleBounceMultiple([staffName]);
   };
 
-  const handleCancelChoiceMultiple = async (names: string[]) => {
+  const handleCancelChoiceMultiple = (names: string[]) => {
     if (!names || names.length === 0) return;
     const targetNames = names.filter(
       (n) => !!(activeChoices[n] || activeChoices[staffRenameMap.get(n) || n]),
@@ -1564,21 +1645,24 @@ export default function App() {
       });
     });
 
-    try {
-      // Optimistic update for instant UI feedback
-      setRawActiveChoices((prev) => {
-        const next = { ...prev };
-        keysToRemove.forEach((key) => {
-          delete next[key];
-        });
-        return next;
-      });
+    const keyList = Array.from(keysToRemove);
+    if (!acquireChoiceLock(keyList)) return;
 
-      await removeActiveChoicesMultiple(selectedDate, Array.from(keysToRemove));
-    } catch (error) {
-      console.error("초이스 취소 오류:", error);
-      setAlertConfig({ message: "초이스 취소 처리 중 오류가 발생했습니다." });
-    }
+    const dateAtAction = selectedDate;
+    const rollback = beginChoiceEdit(keyList, dateAtAction, (current) =>
+      applyChoiceRemoval(current, keyList),
+    );
+    void (async () => {
+      try {
+        await removeActiveChoicesMultiple(dateAtAction, keyList);
+      } catch (error) {
+        console.error("초이스 취소 오류:", error);
+        rollback();
+        setAlertConfig({ message: "초이스 취소 처리 중 오류가 발생했습니다." });
+      } finally {
+        releaseChoiceLock(keyList);
+      }
+    })();
   };
 
   const handleFinishMultiple = async (staffNames: string[]) => {

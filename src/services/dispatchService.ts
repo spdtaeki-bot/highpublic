@@ -35,6 +35,11 @@ import {
 } from '../lib/bulkCollect';
 import { DispatchRecord, BouncedRecord, SystemType, StaffType, ActiveChoice } from '../types';
 import {
+  buildActiveChoiceFieldWrites,
+  isMissingDocumentError,
+  type ActiveChoiceFieldWrite,
+} from '../lib/activeChoiceWrite';
+import {
   calculateDispatchMoney,
   planNewTableRebalance,
   TABLE_NEW_RULE_START_DATE,
@@ -475,64 +480,73 @@ export const updateActiveChoices = async (
   }
 };
 
+async function writeActiveChoiceFields(
+  date: string,
+  writes: ActiveChoiceFieldWrite[],
+  missingDocData: Record<string, unknown> | null,
+) {
+  if (writes.length === 0) return;
+  const id = `${FIXED_UID}_${date}`;
+  const docRef = doc(db, ATTENDANCE_COLLECTION, id);
+  const [first, ...rest] = writes;
+  try {
+    try {
+      // 맵 전체를 다시 쓰지 않는다. 이름에 '.' 이 있어도 그 키만 갱신된다.
+      await updateDoc(
+        docRef,
+        first.path,
+        first.value,
+        ...rest.flatMap((write) => [write.path, write.value]),
+      );
+    } catch (error) {
+      if (!isMissingDocumentError(error)) throw error;
+      // 문서가 없으면 예전과 같이 만들지 않거나, 해당 초이스만 담아 만든다.
+      if (!missingDocData) return;
+      await setDoc(docRef, missingDocData, { merge: true });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `${ATTENDANCE_COLLECTION}/${id}`);
+  }
+}
+
 export const setActiveChoicesMultiple = async (
   date: string,
   staffNames: string[],
   establishmentName: string,
   choiceTime: string
 ) => {
-  const id = `${FIXED_UID}_${date}`;
-  try {
-    const docRef = doc(db, ATTENDANCE_COLLECTION, id);
-    const existingDoc = await getDoc(docRef);
-    let activeChoices: Record<string, ActiveChoice> = {};
-    if (existingDoc.exists()) {
-      activeChoices = { ...(existingDoc.data().activeChoices || {}) };
-    }
-    staffNames.forEach((name) => {
-      activeChoices[name] = {
-        establishmentName,
-        choiceTime,
-        createdAt: Timestamp.now(),
-      };
+  const activeChoices: Record<string, ActiveChoice> = {};
+  staffNames.forEach((name) => {
+    activeChoices[name] = sanitizeForFirestore({
+      establishmentName,
+      choiceTime,
+      createdAt: Timestamp.now(),
     });
-    if (existingDoc.exists()) {
-      await updateDoc(docRef, {
-        activeChoices: sanitizeForFirestore(activeChoices),
-      });
-    } else {
-      await setDoc(docRef, {
-        date,
-        activeChoices: sanitizeForFirestore(activeChoices),
-        uid: FIXED_UID,
-      }, { merge: true });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `${ATTENDANCE_COLLECTION}/${id}`);
-  }
+  });
+  await writeActiveChoiceFields(
+    date,
+    buildActiveChoiceFieldWrites(
+      Object.entries(activeChoices).map(([name, value]) => ({ name, value })),
+    ),
+    {
+      date,
+      activeChoices,
+      uid: FIXED_UID,
+    },
+  );
 };
 
 export const removeActiveChoicesMultiple = async (
   date: string,
   staffNames: string[]
 ) => {
-  const id = `${FIXED_UID}_${date}`;
-  try {
-    const docRef = doc(db, ATTENDANCE_COLLECTION, id);
-    const existingDoc = await getDoc(docRef);
-    if (!existingDoc.exists()) return;
-    const activeChoices: Record<string, ActiveChoice> = {
-      ...(existingDoc.data().activeChoices || {}),
-    };
-    staffNames.forEach((name) => {
-      delete activeChoices[name];
-    });
-    await updateDoc(docRef, {
-      activeChoices: sanitizeForFirestore(activeChoices),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `${ATTENDANCE_COLLECTION}/${id}`);
-  }
+  await writeActiveChoiceFields(
+    date,
+    buildActiveChoiceFieldWrites(
+      staffNames.map((name) => ({ name, value: deleteField() })),
+    ),
+    null,
+  );
 };
 
 export const updateManualDailyProfit = async (staffName: string, date: string, amount: number | null) => {

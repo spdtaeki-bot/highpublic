@@ -22,6 +22,7 @@ export function ChoiceSetupModal({
   const [establishmentName, setEstablishmentName] = useState("");
   const [choiceTime, setChoiceTime] = useState(() => format(new Date(), "HH:mm"));
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const timeTouchedRef = useRef(false);
@@ -44,6 +45,7 @@ export function ChoiceSetupModal({
   useEffect(() => {
     if (!isOpen) {
       timeTouchedRef.current = false;
+      submittingRef.current = false;
       return;
     }
     // 여는 순간의 실제 시각만 넣는다. 사용자가 고친 뒤에는 시계가 갱신돼도 유지한다.
@@ -63,6 +65,7 @@ export function ChoiceSetupModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     const trimmedEst = establishmentName.trim();
     if (!trimmedEst) {
       setError("가게명을 입력해주세요.");
@@ -76,16 +79,17 @@ export function ChoiceSetupModal({
       return;
     }
 
+    submittingRef.current = true;
     setIsSubmitting(true);
     setError(null);
     try {
       await onConfirm(trimmedEst, trimmedTime);
       onClose();
     } catch (err: any) {
+      submittingRef.current = false;
+      setIsSubmitting(false);
       console.error("초이스 설정 오류:", err);
       setError(err?.message || "초이스 설정 중 오류가 발생했습니다.");
-    } finally {
-      setIsSubmitting(false);
     }
   };
 
