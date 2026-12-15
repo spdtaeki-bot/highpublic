@@ -1252,9 +1252,41 @@ export default function App() {
         newOffIds,
         newOffTimes,
       );
+      return true;
     } catch (error) {
       console.error("일괄 퇴근 처리 오류:", error);
       setAlertConfig({ message: "일괄 퇴근 처리 중 오류가 발생했습니다." });
+      return false;
+    }
+  };
+
+  const returnStaffFromOff = async (staffNames: string[]) => {
+    try {
+      const targetIds = staff
+        .filter((member) => member.id && staffNames.includes(member.name) && offStaffIds.includes(member.id))
+        .map((member) => member.id!);
+      if (targetIds.length === 0) return false;
+      const targetSet = new Set(targetIds);
+      const newOffIds = offStaffIds.filter((id) => !targetSet.has(id));
+      const newOffTimes = { ...offTimes };
+      targetIds.forEach((id) => {
+        delete newOffTimes[id];
+      });
+      await updateAttendance(
+        selectedDate,
+        workingStaffIds,
+        newOffIds,
+        newOffTimes,
+        undefined,
+        undefined,
+        undefined,
+        { removeOffStaffIds: targetIds },
+      );
+      return true;
+    } catch (error) {
+      console.error("복귀 처리 오류:", error);
+      setAlertConfig({ message: "복귀 처리 중 오류가 발생했습니다." });
+      return false;
     }
   };
 
@@ -1695,9 +1727,10 @@ export default function App() {
           inChoice: !!choice,
           choiceEstablishment: choice?.establishmentName,
           ongoingEstablishment: ongoing?.establishmentName,
+          off: Boolean(member.id && offStaffIds.includes(member.id)),
         };
       });
-  }, [staff, workingStaffIds, activeChoices, records, selectedDate]);
+  }, [staff, workingStaffIds, offStaffIds, activeChoices, records, selectedDate]);
 
   const findOngoingDispatch = (staffName: string) =>
     records.find((record) => {
@@ -1721,46 +1754,70 @@ export default function App() {
       return decision.spoken;
     }
 
-    const now = format(new Date(), "HH:mm");
+    const now = decision.time || format(new Date(), "HH:mm");
+    const names = decision.staffNames;
+    if (names.some((name) => choiceWriteLockRef.current.has(name))) {
+      const spoken = "이전 요청을 처리하는 중입니다. 다시 말해 주세요";
+      speakKorean(spoken);
+      return spoken;
+    }
     try {
       if (decision.action === "choice") {
-        await commitChoice([decision.staffName], decision.establishmentName, now);
+        await commitChoice(names, decision.establishmentName, now);
+      } else if (decision.action === "cancel-choice") {
+        const saved = await commitCancelChoice(names);
+        if (!saved) {
+          const spoken = "저장 실패";
+          speakKorean(spoken);
+          return spoken;
+        }
       } else if (decision.action === "progress") {
-        if (!isStaffClockedIn(decision.staffName)) {
-          const spoken = `${decision.speechName}은(는) 출근 등록이 되어 있지 않아 진행 기록에서 제외했습니다.`;
+        const absent = names.filter((name) => !isStaffClockedIn(name));
+        if (absent.length > 0) {
+          const spoken = `${absent.join(", ")}은(는) 출근 등록이 되어 있지 않아 진행할 수 없습니다`;
           speakKorean(spoken);
           return spoken;
         }
-        await commitChoiceAction(
-          "PROGRESS",
-          [decision.staffName],
-          decision.establishmentName,
-          now,
-        );
+        await commitChoiceAction("PROGRESS", names, decision.establishmentName, now);
       } else if (decision.action === "bounce-choice") {
-        await commitChoiceAction(
-          "BOUNCE",
-          [decision.staffName],
-          decision.establishmentName,
-          now,
-        );
-      } else if (decision.action === "bounce-ongoing") {
-        const ongoing = findOngoingDispatch(decision.staffName);
-        if (!ongoing) {
-          const spoken = "다시 말해 주세요";
+        await commitChoiceAction("BOUNCE", names, decision.establishmentName, now);
+      } else if (decision.action === "bounce-ongoing" || decision.action === "bounce-split") {
+        const ongoingNames = decision.ongoingNames || (decision.action === "bounce-ongoing" ? names : []);
+        const waitingNames = decision.waitingNames || [];
+        const ongoing = [];
+        for (const name of ongoingNames) {
+          const record = findOngoingDispatch(name);
+          if (!record) {
+            const spoken = "다시 말해 주세요";
+            speakKorean(spoken);
+            return spoken;
+          }
+          ongoing.push({ staffName: name, record });
+        }
+        await saveBounceRecords(decision.establishmentName, now, ongoing, waitingNames);
+      } else if (decision.action === "finish") {
+        const saved = await handleFinishMultiple(names, now);
+        if (!saved) {
+          const spoken = "저장 실패";
           speakKorean(spoken);
           return spoken;
         }
-        await saveBounceRecords(
-          decision.establishmentName,
-          now,
-          [{ staffName: decision.staffName, record: ongoing }],
-          [],
-        );
+      } else if (decision.action === "off") {
+        const saved = await handleToggleOffMultiple(names);
+        if (!saved) {
+          const spoken = "저장 실패";
+          speakKorean(spoken);
+          return spoken;
+        }
+      } else if (decision.action === "return") {
+        const saved = await returnStaffFromOff(names);
+        if (!saved) {
+          const spoken = "저장 실패";
+          speakKorean(spoken);
+          return spoken;
+        }
       } else {
-        await saveBounceRecords(decision.establishmentName, now, [], [
-          decision.staffName,
-        ]);
+        await saveBounceRecords(decision.establishmentName, now, [], names);
       }
       speakKorean(decision.spoken);
       return decision.spoken;
@@ -1789,12 +1846,12 @@ export default function App() {
     handleBounceMultiple([staffName]);
   };
 
-  const handleCancelChoiceMultiple = (names: string[]) => {
-    if (!names || names.length === 0) return;
+  const commitCancelChoice = (names: string[]): Promise<boolean> => {
+    if (!names || names.length === 0) return Promise.resolve(false);
     const targetNames = names.filter(
       (n) => !!(activeChoices[n] || activeChoices[staffRenameMap.get(n) || n]),
     );
-    if (targetNames.length === 0) return;
+    if (targetNames.length === 0) return Promise.resolve(false);
 
     const keysToRemove = new Set<string>();
     targetNames.forEach((n) => {
@@ -1809,26 +1866,32 @@ export default function App() {
     });
 
     const keyList = Array.from(keysToRemove);
-    if (!acquireChoiceLock(keyList)) return;
+    if (!acquireChoiceLock(keyList)) return Promise.resolve(false);
 
     const dateAtAction = selectedDate;
     const rollback = beginChoiceEdit(keyList, dateAtAction, (current) =>
       applyChoiceRemoval(current, keyList),
     );
-    void (async () => {
+    return (async () => {
       try {
         await removeActiveChoicesMultiple(dateAtAction, keyList);
+        return true;
       } catch (error) {
         console.error("초이스 취소 오류:", error);
         rollback();
         setAlertConfig({ message: "초이스 취소 처리 중 오류가 발생했습니다." });
+        return false;
       } finally {
         releaseChoiceLock(keyList);
       }
     })();
   };
 
-  const handleFinishMultiple = async (staffNames: string[]) => {
+  const handleCancelChoiceMultiple = (names: string[]) => {
+    void commitCancelChoice(names);
+  };
+
+  const handleFinishMultiple = async (staffNames: string[], timeStr?: string) => {
     try {
       const getBusinessDateLocal = (dateStr: string, timeStr: string) => {
         const [h, m] = timeStr.split(":").map(Number);
@@ -1839,7 +1902,8 @@ export default function App() {
         return addMinutes(baseDate, h * 60 + m);
       };
 
-      const nowStr = format(new Date(), "HH:mm");
+      const nowStr =
+        timeStr && /^\d{2}:\d{2}$/.test(timeStr) ? timeStr : format(new Date(), "HH:mm");
       const end = getBusinessDateLocal(selectedDate, nowStr);
       let changed = false;
 
@@ -1868,12 +1932,13 @@ export default function App() {
         }
       });
 
-      if (changed) {
-        await Promise.all(updatePromises);
-      }
+      if (!changed) return false;
+      await Promise.all(updatePromises);
+      return true;
     } catch (error) {
       console.error("일괄 종료 처리 오류:", error);
       setAlertConfig({ message: "일괄 종료 처리 중 오류가 발생했습니다." });
+      return false;
     }
   };
 
@@ -2086,8 +2151,8 @@ export default function App() {
   } = useMultiSelect(
     handleAddRecordForStaff,
     (name, isOff) => handleFocusStaffRecord(name),
-    handleFinishMultiple,
-    handleToggleOffMultiple,
+    (names) => handleFinishMultiple(names).then(() => undefined),
+    (names) => handleToggleOffMultiple(names).then(() => undefined),
     handleBounceMultiple,
     handleChoiceMultiple,
     handleProgressMultiple,
@@ -4959,12 +5024,12 @@ export default function App() {
                 activeChoices={activeChoices}
                 onToggleAttendance={handleToggleAttendance}
                 onToggleOff={handleToggleOff}
-                onToggleOffMultiple={handleToggleOffMultiple}
+                onToggleOffMultiple={(names) => handleToggleOffMultiple(names).then(() => undefined)}
                 onBounceMultiple={handleBounceMultiple}
                 onChoiceMultiple={handleChoiceMultiple}
                 onCancelChoiceMultiple={handleCancelChoiceMultiple}
                 onProgressMultiple={handleProgressMultiple}
-                onFinishMultiple={handleFinishMultiple}
+                onFinishMultiple={(names) => handleFinishMultiple(names).then(() => undefined)}
                 onAddRecord={(names) => {
                   handleAddRecordForStaff(
                     Array.isArray(names) ? names : [names],
