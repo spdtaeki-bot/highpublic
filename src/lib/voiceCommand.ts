@@ -99,9 +99,46 @@ const ACTION_FORMS: { action: SpokenAction; forms: string[] }[] = [
   { action: "progress", forms: ["진행해요", "진행해", "진행요", "진행"] },
   {
     action: "bounce",
-    forms: ["튕김요", "팅김요", "튕겼어", "튕겨", "튕김", "팅김"],
+    forms: [
+      "튕김요",
+      "팅김요",
+      "튕겼어",
+      "팅겼어",
+      "튕겼",
+      "팅겼",
+      "튕겨",
+      "팅겨",
+      "띵김",
+      "딩김",
+      "튕김",
+      "팅김",
+      "티니",
+      "튕이",
+      "팅이",
+      "띵",
+      "튕",
+      "팅",
+      "딩",
+      "틴",
+    ],
   },
-  { action: "finish", forms: ["진행종료", "진행끝", "종료해", "종료요", "종료"] },
+  {
+    action: "finish",
+    forms: [
+      "진행종료",
+      "진행끝",
+      "끝났어",
+      "끝났다",
+      "끝났음",
+      "종료해",
+      "종료요",
+      "끝냈",
+      "끝났",
+      "끝남",
+      "종료",
+      "끝",
+    ],
+  },
   { action: "off", forms: ["퇴근해", "퇴근요", "퇴근"] },
   { action: "return", forms: ["복귀해", "복귀요", "복귀"] },
 ];
@@ -152,6 +189,13 @@ export function interpretVoiceCommand(
   if (!action) return { ok: false, spoken: "다시 말해 주세요" };
   if (!action.remainder) {
     return { ok: false, spoken: "이름을 말하지 않았습니다. 다시 말해 주세요" };
+  }
+  const actionTail = compactText.slice(-action.consumed);
+  if (
+    Array.from(actionTail).length <= 2 &&
+    shortActionConflicts(transcript, actionTail, context)
+  ) {
+    return { ok: false, spoken: "동작이 이름이나 가게와 겹칩니다. 다시 말해 주세요" };
   }
 
   const spaced = removeTrailingCompact(normalize(transcript), compactText.slice(-action.consumed));
@@ -647,6 +691,40 @@ function parseKoreanNumber(raw: string): number | null {
   return null;
 }
 
+function shortActionConflicts(
+  transcript: string,
+  tail: string,
+  context: VoiceContext,
+): boolean {
+  const keys = new Set<string>();
+  for (const person of context.staff) {
+    const name = compact(person.name);
+    if (name) keys.add(name);
+    for (const alias of person.aliases) {
+      const key = compact(alias);
+      if (key) keys.add(key);
+    }
+  }
+  for (const store of context.establishments) {
+    const key = compact(store);
+    if (key) keys.add(key);
+  }
+  if (keys.has(tail)) return true;
+  const tokens = normalize(transcript).split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  const last = compact(tokens[tokens.length - 1]);
+  if (keys.has(last)) return true;
+  if (last.endsWith(tail)) {
+    const stem = last.slice(0, last.length - tail.length);
+    if (stem && keys.has(stem + tail)) return true;
+  }
+  if (tokens.length >= 2) {
+    const previous = compact(tokens[tokens.length - 2]);
+    if (previous && keys.has(previous + tail)) return true;
+  }
+  return false;
+}
+
 function removeTrailingCompact(spaced: string, actionCompact: string): string {
   let end = spaced.length;
   let built = "";
@@ -693,6 +771,7 @@ function stripAction(compactText: string): {
     const tail = compactText.slice(-length);
     for (const group of ACTION_FORMS) {
       for (const form of group.forms) {
+        if (compact(form).length < 3) continue;
         if (Math.abs(compact(form).length - length) > 1) continue;
         const score = jamoSimilarity(tail, compact(form));
         if (!best || score > best.score + 0.001) {
