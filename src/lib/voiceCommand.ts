@@ -215,6 +215,11 @@ export function collectVoiceAliases(
   return Array.from(aliases);
 }
 
+/** 저장 완료, 취소, 실패 안내가 화면에 남는 시간. */
+export const VOICE_CAPTION_RESULT_MS = 4000;
+/** 맞습니까, 이름 고르기 대기가 이 시간이 지나면 안내와 함께 끝난다. */
+export const VOICE_CAPTION_WAITING_MS = 12000;
+
 export function speakKorean(text: string): Promise<void> {
   if (typeof window === "undefined" || !window.speechSynthesis || !text.trim()) {
     return Promise.resolve();

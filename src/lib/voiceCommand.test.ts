@@ -8,6 +8,8 @@ import {
   collectVoiceAliases,
   interpretVoiceCommand,
   interpretVoiceHearings,
+  VOICE_CAPTION_RESULT_MS,
+  VOICE_CAPTION_WAITING_MS,
   type VoiceContext,
   type VoiceRosterPerson,
 } from "./voiceCommand.ts";
@@ -699,6 +701,11 @@ test("진행, 초이스, 퇴근, 복귀의 흔한 오인식도 같은 동작으�
     assert.equal(finish.confident, false);
     assert.equal(finish.spoken, "서율, 종료 완료");
   }
+});
+
+test("음성 안내는 결과 뒤 4초, 확인 대기는 그보다 길게 남는다", () => {
+  assert.equal(VOICE_CAPTION_RESULT_MS, 4000);
+  assert.ok(VOICE_CAPTION_WAITING_MS > VOICE_CAPTION_RESULT_MS);
 });
 
 test("진희와 지니와 진이는 같은 발음이고 초이스로 맞춘다", () => {
