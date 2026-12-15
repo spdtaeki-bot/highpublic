@@ -139,9 +139,13 @@ import { ChoiceSetupModal } from "./components/ChoiceSetupModal";
 import { ChoiceActionModal } from "./components/ChoiceActionModal";
 import { VoiceCommandButton } from "./components/VoiceCommandButton";
 import {
+  applyNameClarification,
+  classifyVoiceReply,
   collectVoiceAliases,
-  interpretVoiceCommand,
+  interpretVoiceHearings,
   speakKorean,
+  type NameClarification,
+  type VoiceDecision,
   type VoiceRosterPerson,
 } from "./lib/voiceCommand";
 import {
@@ -579,6 +583,11 @@ export default function App() {
     return format(now, "yyyy-MM-dd");
   });
   const choiceWriteLockRef = useRef(new Set<string>());
+  const voicePendingRef = useRef<
+    | { kind: "confirm"; decision: Extract<VoiceDecision, { ok: true }> }
+    | { kind: "pick"; clarify: NameClarification }
+    | null
+  >(null);
   const selectedDateRef = useRef(selectedDate);
   selectedDateRef.current = selectedDate;
 
@@ -1744,47 +1753,33 @@ export default function App() {
       return start.getTime() === end.getTime();
     });
 
-  const handleVoiceTranscript = async (transcript: string) => {
-    const decision = interpretVoiceCommand(transcript, {
-      staff: voiceRoster,
-      establishments: voiceEstablishments,
-    });
-    if (!decision.ok) {
-      speakKorean(decision.spoken);
-      return decision.spoken;
-    }
+  const replyVoice = async (message: string, listenAgain = false) => {
+    await speakKorean(message);
+    return { message, listenAgain };
+  };
 
+  const executeVoiceDecision = async (decision: Extract<VoiceDecision, { ok: true }>) => {
     const now = decision.time || format(new Date(), "HH:mm");
     const names = decision.staffNames;
     if (names.some((name) => choiceWriteLockRef.current.has(name))) {
-      const spoken = "이전 요청을 처리하는 중입니다. 다시 말해 주세요";
-      speakKorean(spoken);
-      return spoken;
+      return replyVoice("이전 요청을 처리하는 중입니다. 다시 말해 주세요");
     }
     try {
       if (decision.action === "choice") {
         await commitChoice(names, decision.establishmentName, now);
       } else if (decision.action === "cancel-choice") {
         const saved = await commitCancelChoice(names);
-        if (!saved) {
-          const spoken = "저장 실패";
-          speakKorean(spoken);
-          return spoken;
-        }
+        if (!saved) return replyVoice("저장 실패");
       } else if (decision.action === "progress") {
         const absent = names.filter((name) => !isStaffClockedIn(name));
         if (absent.length > 0) {
-          const spoken = `${absent.join(", ")}은(는) 출근 등록이 되어 있지 않아 진행할 수 없습니다`;
-          speakKorean(spoken);
-          return spoken;
+          return replyVoice(`${absent.join(", ")}은(는) 출근 등록이 되어 있지 않아 진행할 수 없습니다`);
         }
         await commitChoiceAction("PROGRESS", names, decision.establishmentName, now);
       } else if (decision.action === "progress-direct") {
         const absent = names.filter((name) => !isStaffClockedIn(name));
         if (absent.length > 0) {
-          const spoken = `${absent.join(", ")}은(는) 출근 등록이 되어 있지 않아 진행할 수 없습니다`;
-          speakKorean(spoken);
-          return spoken;
+          return replyVoice(`${absent.join(", ")}은(는) 출근 등록이 되어 있지 않아 진행할 수 없습니다`);
         }
         await commitChoice(names, decision.establishmentName, now);
         try {
@@ -1806,49 +1801,78 @@ export default function App() {
         const ongoing = [];
         for (const name of ongoingNames) {
           const record = findOngoingDispatch(name);
-          if (!record) {
-            const spoken = "다시 말해 주세요";
-            speakKorean(spoken);
-            return spoken;
-          }
+          if (!record) return replyVoice("다시 말해 주세요");
           ongoing.push({ staffName: name, record });
         }
         await saveBounceRecords(decision.establishmentName, now, ongoing, waitingNames);
       } else if (decision.action === "finish") {
         const saved = await handleFinishMultiple(names, now);
-        if (!saved) {
-          const spoken = "저장 실패";
-          speakKorean(spoken);
-          return spoken;
-        }
+        if (!saved) return replyVoice("저장 실패");
       } else if (decision.action === "off") {
         const saved = await handleToggleOffMultiple(names);
-        if (!saved) {
-          const spoken = "저장 실패";
-          speakKorean(spoken);
-          return spoken;
-        }
+        if (!saved) return replyVoice("저장 실패");
       } else if (decision.action === "return") {
         const saved = await returnStaffFromOff(names);
-        if (!saved) {
-          const spoken = "저장 실패";
-          speakKorean(spoken);
-          return spoken;
-        }
+        if (!saved) return replyVoice("저장 실패");
       } else {
         await saveBounceRecords(decision.establishmentName, now, [], names);
       }
-      speakKorean(decision.spoken);
-      return decision.spoken;
+      return replyVoice(decision.spoken);
     } catch (error) {
       const busy =
         error instanceof Error && error.message === CHOICE_ACTION_BUSY_MESSAGE;
-      const spoken = busy
-        ? "이전 요청을 처리하는 중입니다. 다시 말해 주세요"
-        : "저장 실패";
-      speakKorean(spoken);
-      return spoken;
+      return replyVoice(
+        busy ? "이전 요청을 처리하는 중입니다. 다시 말해 주세요" : "저장 실패",
+      );
     }
+  };
+
+  const handleVoiceTranscript = async (transcripts: string[]) => {
+    const voiceContext = {
+      staff: voiceRoster,
+      establishments: voiceEstablishments,
+    };
+    const pending = voicePendingRef.current;
+    let heard = transcripts;
+    if (pending) {
+      const top = transcripts[0] || "";
+      const reply = classifyVoiceReply(top);
+      if (pending.kind === "confirm" && reply === "yes") {
+        voicePendingRef.current = null;
+        return executeVoiceDecision(pending.decision);
+      }
+      if (reply === "no") {
+        voicePendingRef.current = null;
+        return replyVoice("취소했습니다");
+      }
+      if (pending.kind === "pick") {
+        for (const transcript of transcripts) {
+          const applied = applyNameClarification(transcript, pending.clarify, voiceContext);
+          if (!applied) continue;
+          voicePendingRef.current = null;
+          if (applied.ok === false && applied.clarify) {
+            voicePendingRef.current = { kind: "pick", clarify: applied.clarify };
+            return replyVoice(applied.spoken, true);
+          }
+          if (applied.ok === false) return replyVoice(applied.spoken);
+          return executeVoiceDecision(applied);
+        }
+      }
+      voicePendingRef.current = null;
+      heard = transcripts;
+    }
+
+    const decision = interpretVoiceHearings(heard, voiceContext);
+    if (decision.ok === false && decision.clarify) {
+      voicePendingRef.current = { kind: "pick", clarify: decision.clarify };
+      return replyVoice(decision.spoken, true);
+    }
+    if (decision.ok && !decision.confident) {
+      voicePendingRef.current = { kind: "confirm", decision };
+      return replyVoice(decision.question, true);
+    }
+    if (!decision.ok) return replyVoice(decision.spoken);
+    return executeVoiceDecision(decision);
   };
 
   const handleProgressFromChoice = async (
