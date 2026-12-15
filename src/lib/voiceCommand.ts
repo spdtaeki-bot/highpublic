@@ -4,6 +4,8 @@
  * 저장은 하지 않는다. 화면은 이 결과가 가리키는 기존 초이스/진행/튕김 함수만 호출한다.
  */
 
+import { pronunciationDistance, pronunciationSimilarity, pronounceKey } from "./voicePronounce";
+
 export interface VoiceRosterPerson {
   name: string;
   aliases: string[];
@@ -45,7 +47,7 @@ export interface NameClarification {
 }
 
 export type VoiceDecision =
-  | { ok: false; spoken: string; clarify?: NameClarification }
+  | { ok: false; spoken: string; clarify?: NameClarification; score?: number }
   | {
       ok: true;
       action: VoiceActionKind;
@@ -63,6 +65,7 @@ export type VoiceDecision =
       /** 이름·가게·동작이 모두 정확히 맞으면 바로 저장한다. */
       confident: boolean;
       question: string;
+      score?: number;
     };
 
 const CHO = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
@@ -245,7 +248,7 @@ export function isSpeechRecognitionSupported(): boolean {
   );
 }
 
-export function interpretVoiceCommand(
+function interpretStructured(
   transcript: string,
   context: VoiceContext,
 ): VoiceDecision {
@@ -313,6 +316,339 @@ export function interpretVoiceCommand(
   );
 }
 
+function isHangulSyllable(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return code >= 0xac00 && code <= 0xd7a3;
+}
+
+function personLooseOk(distance: number, similarity: number): boolean {
+  if (distance === 0) return true;
+  return similarity >= 0.5 && distance <= 4;
+}
+
+function storeLooseOk(distance: number, similarity: number): boolean {
+  if (distance === 0) return true;
+  return similarity >= 0.72 && distance <= 2;
+}
+
+interface GluePerson {
+  person: VoiceRosterPerson;
+  speechName: string;
+  score: number;
+  text: string;
+}
+
+interface GlueState {
+  cost: number;
+  exact: boolean;
+  people: GluePerson[];
+}
+
+function relaxGlue(states: Array<GlueState | null>, index: number, next: GlueState) {
+  const prev = states[index];
+  if (
+    !prev ||
+    next.cost < prev.cost - 0.001 ||
+    (Math.abs(next.cost - prev.cost) < 0.001 && next.people.length > prev.people.length)
+  ) {
+    states[index] = next;
+  }
+}
+
+function matchActionSuffix(
+  chars: string[],
+  context: VoiceContext,
+): { blocked: true } | { action: SpokenAction; form: string; length: number; exact: boolean } | null {
+  const keys = new Set<string>();
+  for (const person of context.staff) {
+    const name = compact(person.name);
+    if (name) keys.add(name);
+    for (const alias of person.aliases) {
+      const key = compact(alias);
+      if (key) keys.add(key);
+    }
+  }
+  for (const store of context.establishments) {
+    const key = compact(store);
+    if (key) keys.add(key);
+  }
+  let best: { action: SpokenAction; form: string; length: number; exact: boolean; cost: number } | null =
+    null;
+  for (const group of ACTION_FORMS) {
+    for (const form of group.forms) {
+      const formChars = Array.from(compact(form)).filter(isHangulSyllable);
+      if (formChars.length === 0 || formChars.length > chars.length) continue;
+      const lengths = formChars.length <= 1
+        ? [formChars.length]
+        : [formChars.length - 1, formChars.length, formChars.length + 1];
+      for (const length of lengths) {
+        if (length < 1 || length > chars.length) continue;
+        const slice = chars.slice(chars.length - length).join("");
+        const distance = pronunciationDistance(slice, form);
+        const exact = distance === 0;
+        if (!exact && (formChars.length <= 1 || distance > 1 || pronunciationSimilarity(slice, form) < 0.72)) {
+          continue;
+        }
+        const cost = distance - length * 0.02;
+        if (
+          !best ||
+          cost < best.cost - 0.001 ||
+          (Math.abs(cost - best.cost) < 0.001 && length > best.length)
+        ) {
+          best = { action: group.action, form, length, exact, cost };
+        }
+      }
+    }
+  }
+  if (!best) return null;
+  const spoken = chars.slice(chars.length - best.length).join("");
+  const spokenKey = pronounceKey(spoken);
+  const soundsLikeName = Array.from(keys).some((key) => key.length <= 2 && pronounceKey(key) === spokenKey);
+  if (best.length <= 2 && (keys.has(compact(spoken)) || keys.has(compact(best.form)) || soundsLikeName)) {
+    return { blocked: true };
+  }
+  return best;
+}
+
+function segmentGluedNames(
+  chars: string[],
+  context: VoiceContext,
+): { people: GluePerson[]; store?: { name: string; score: number }; exact: boolean } | null {
+  const states: Array<GlueState | null> = Array(chars.length + 1).fill(null);
+  states[0] = { cost: 0, exact: true, people: [] };
+  const particles = ["이랑", "하고", "랑", "은", "는", "을", "를", "과", "와", "이", "가", "도", "요"];
+  for (let index = 0; index < chars.length; index += 1) {
+    const state = states[index];
+    if (!state) continue;
+    if (state.people.length > 0) {
+      const rest = chars.slice(index).join("");
+      for (const particle of particles) {
+        if (!rest.startsWith(particle)) continue;
+        relaxGlue(states, index + Array.from(particle).length, state);
+      }
+    }
+    for (const person of context.staff) {
+      for (const aliasRaw of person.aliases) {
+        const alias = compact(aliasRaw);
+        const aliasLen = Array.from(alias).filter(isHangulSyllable).length;
+        if (aliasLen < 2) continue;
+        for (const length of [aliasLen - 1, aliasLen, aliasLen + 1]) {
+          if (length < 2 || index + length > chars.length) continue;
+          const text = chars.slice(index, index + length).join("");
+          const distance = pronunciationDistance(text, alias);
+          const similarity = distance === 0 ? 1 : pronunciationSimilarity(text, alias);
+          if (!personLooseOk(distance, similarity)) continue;
+          relaxGlue(states, index + length, {
+            cost: state.cost + distance,
+            exact: state.exact && distance === 0,
+            people: [
+              ...state.people,
+              {
+                person,
+                speechName: shortSpeechName(person, alias),
+                score: distance === 0 ? 1 : similarity,
+                text,
+              },
+            ],
+          });
+        }
+      }
+    }
+  }
+
+  let best: { cost: number; exact: boolean; people: GluePerson[]; store?: { name: string; score: number } } | null =
+    null;
+  const consider = (
+    state: GlueState,
+    store?: { name: string; score: number },
+    storeDistance = 0,
+  ) => {
+    if (state.people.length === 0) return;
+    const cost = state.cost + storeDistance;
+    const candidate = {
+      cost,
+      exact: state.exact && (!store || store.score === 1),
+      people: state.people,
+      store,
+    };
+    if (!best || cost < best.cost - 0.001) {
+      best = candidate;
+      return;
+    }
+    if (Math.abs(cost - best.cost) > 0.001) return;
+    const storeBetter = Boolean(store) && !best.store;
+    const shorterStore = Boolean(store && best.store && store.name.length < best.store.name.length);
+    if (storeBetter || shorterStore || state.people.length > best.people.length) best = candidate;
+  };
+
+  for (let index = 0; index <= chars.length; index += 1) {
+    const state = states[index];
+    if (!state) continue;
+    if (index === chars.length) {
+      consider(state);
+      continue;
+    }
+    const rest = chars.slice(index).join("");
+    const storeHits: { name: string; score: number; distance: number }[] = [];
+    for (const storeName of context.establishments) {
+      const distance = pronunciationDistance(rest, storeName);
+      const similarity = distance === 0 ? 1 : pronunciationSimilarity(rest, storeName);
+      if (!storeLooseOk(distance, similarity)) continue;
+      storeHits.push({ name: storeName.trim(), score: similarity, distance });
+    }
+    storeHits.sort((a, b) => b.score - a.score || a.distance - b.distance);
+    if (storeHits.length > 1 && storeHits[0].score - storeHits[1].score < 0.08) continue;
+    if (storeHits[0]) {
+      consider(
+        state,
+        { name: storeHits[0].name, score: storeHits[0].distance === 0 ? 1 : storeHits[0].score },
+        storeHits[0].distance,
+      );
+    }
+  }
+  return best;
+}
+
+function guessSpokenAction(people: GluePerson[], store: string): SpokenAction {
+  if (people.length > 0 && people.every((person) => person.person.inChoice)) return "progress";
+  if (people.length > 0 && people.every((person) => Boolean(person.person.ongoingEstablishment?.trim()))) {
+    return "finish";
+  }
+  if (people.length > 0 && people.every((person) => person.person.off)) return "return";
+  if (store) return "choice";
+  return "choice";
+}
+
+function tiedGluedPeople(
+  people: GluePerson[],
+  context: VoiceContext,
+):
+  | { kind: "many"; label: string }
+  | {
+      kind: "two";
+      before: ResolvedPerson[];
+      options: { name: string; speechName: string }[];
+      after: string[];
+    }
+  | null {
+  for (let index = 0; index < people.length; index += 1) {
+    const hit = people[index];
+    const scored: { person: VoiceRosterPerson; speechName: string; score: number }[] = [];
+    for (const person of context.staff) {
+      let best = 0;
+      let speechName = person.name;
+      for (const alias of person.aliases) {
+        const distance = pronunciationDistance(hit.text, alias);
+        const similarity = distance === 0 ? 1 : pronunciationSimilarity(hit.text, alias);
+        if (similarity > best) {
+          best = similarity;
+          speechName = shortSpeechName(person, alias);
+        }
+      }
+      if (best >= 0.5) scored.push({ person, speechName, score: best });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    const close: { person: VoiceRosterPerson; speechName: string }[] = [];
+    const seen = new Set<string>();
+    for (const item of scored) {
+      if (scored[0].score - item.score >= 0.08) break;
+      if (seen.has(item.person.name)) continue;
+      seen.add(item.person.name);
+      close.push({ person: item.person, speechName: item.speechName });
+    }
+    if (close.length > 2) return { kind: "many", label: close[0].speechName };
+    if (close.length === 2) {
+      return {
+        kind: "two",
+        before: people.slice(0, index).map((person) => ({
+          person: person.person,
+          speechName: person.speechName,
+          score: person.score,
+        })),
+        options: clarificationOptions(close),
+        after: people.slice(index + 1).map((person) => person.speechName),
+      };
+    }
+  }
+  return null;
+}
+
+function interpretGlued(transcript: string, context: VoiceContext): VoiceDecision | null {
+  const clock = extractTime(normalize(transcript));
+  if (clock.error) return { ok: false, spoken: clock.error };
+  const chars = Array.from(compact(clock.rest)).filter(isHangulSyllable);
+  if (chars.length < 2) return null;
+  const matchedAction = matchActionSuffix(chars, context);
+  if (matchedAction && "blocked" in matchedAction) return null;
+  const action = matchedAction && "action" in matchedAction ? matchedAction : null;
+  const prefix = chars.slice(0, chars.length - (action ? action.length : 0));
+  if (prefix.length === 0) return null;
+  const segmented = segmentGluedNames(prefix, context);
+  if (!segmented) return null;
+
+  const spokenAction = action ? action.action : guessSpokenAction(segmented.people, segmented.store?.name || "");
+  const tie = tiedGluedPeople(segmented.people, context);
+  if (tie?.kind === "many") {
+    return {
+      ok: false,
+      spoken: `${tie.label}${subjectParticle(tie.label)} 여러 명입니다. 다시 말해 주세요`,
+    };
+  }
+  if (tie?.kind === "two") {
+    const pending = nameClarify(tie.before, tie.options, tie.after);
+    return {
+      ok: false,
+      spoken: pending.question,
+      score: 55,
+      clarify: {
+        ...pending,
+        action: spokenAction,
+        spokenStore: segmented.store?.name || "",
+        time: clock.time,
+      },
+    };
+  }
+
+  const people = segmented.people.map((person) => ({
+    person: person.person,
+    speechName: person.speechName,
+    score: person.score,
+  }));
+  const actionEstimated =
+    !action || !action.exact || !CANONICAL_ACTION_TAILS.has(compact(action.form));
+  const estimated = actionEstimated || !segmented.exact || Boolean(segmented.store && segmented.store.score < 1);
+  const decision = decideGroup(
+    spokenAction,
+    people,
+    segmented.store?.name || "",
+    clock.time,
+    estimated,
+  );
+  if (decision.ok) return decision;
+  if (!action && decision.spoken.includes("가게 이름")) {
+    return accept("choice", people, "", "초이스", clock.time, undefined, true);
+  }
+  return null;
+}
+
+function hearingRank(decision: VoiceDecision): number {
+  const score = decision.score ?? 0;
+  if (decision.ok && decision.confident) return 1000 + score;
+  if (decision.ok) return 500 + score;
+  if (decision.ok === false && decision.clarify) return 200 + score;
+  return score;
+}
+
+export function interpretVoiceCommand(
+  transcript: string,
+  context: VoiceContext,
+): VoiceDecision {
+  const structured = interpretStructured(transcript, context);
+  const glued = interpretGlued(transcript, context);
+  if (!glued) return structured;
+  return hearingRank(glued) > hearingRank(structured) ? glued : structured;
+}
+
 const YES_REPLIES = new Set(
   [
     "응",
@@ -360,12 +696,16 @@ export function interpretVoiceHearings(
   }
   if (unique.length === 0) return { ok: false, spoken: "다시 말해 주세요" };
   const decisions = unique.map((text) => interpretVoiceCommand(text, context));
-  return (
-    decisions.find((decision) => decision.ok && decision.confident) ||
-    decisions.find((decision) => decision.ok) ||
-    decisions.find((decision) => decision.ok === false && decision.clarify) ||
-    decisions[0]
-  );
+  let best = decisions[0];
+  let bestRank = hearingRank(best);
+  for (let index = 1; index < decisions.length; index += 1) {
+    const rank = hearingRank(decisions[index]);
+    if (rank > bestRank) {
+      best = decisions[index];
+      bestRank = rank;
+    }
+  }
+  return best;
 }
 
 export function applyNameClarification(
@@ -715,6 +1055,7 @@ function accept(
     spoken,
     confident: !estimated && !nameEstimated,
     question,
+    score: Math.round((estimated ? 40 : 80) + (people.reduce((sum, person) => sum + person.score, 0) / people.length) * 20),
   };
 }
 
@@ -1328,11 +1669,7 @@ export function decomposeHangul(text: string): string {
 }
 
 export function jamoSimilarity(left: string, right: string): number {
-  const a = decomposeHangul(left);
-  const b = decomposeHangul(right);
-  const maxLen = Math.max(a.length, b.length);
-  if (maxLen === 0) return 1;
-  return 1 - levenshtein(a, b) / maxLen;
+  return pronunciationSimilarity(left, right);
 }
 
 function levenshtein(a: string, b: string): number {
