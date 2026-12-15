@@ -140,7 +140,8 @@ import { ChoiceActionModal } from "./components/ChoiceActionModal";
 import { VoiceCommandButton } from "./components/VoiceCommandButton";
 import {
   applyNameClarification,
-  classifyVoiceReply,
+  classifyVoiceReplies,
+  isSpokenEcho,
   collectVoiceAliases,
   interpretVoiceHearings,
   speakKorean,
@@ -584,8 +585,8 @@ export default function App() {
   });
   const choiceWriteLockRef = useRef(new Set<string>());
   const voicePendingRef = useRef<
-    | { kind: "confirm"; decision: Extract<VoiceDecision, { ok: true }> }
-    | { kind: "pick"; clarify: NameClarification }
+    | { kind: "confirm"; decision: Extract<VoiceDecision, { ok: true }>; reasked?: boolean }
+    | { kind: "pick"; clarify: NameClarification; reasked?: boolean }
     | null
   >(null);
   const selectedDateRef = useRef(selectedDate);
@@ -1844,8 +1845,12 @@ export default function App() {
     const pending = voicePendingRef.current;
     let heard = transcripts;
     if (pending) {
-      const top = transcripts[0] || "";
-      const reply = classifyVoiceReply(top);
+      const prompt = pending.kind === "confirm" ? pending.decision.question : pending.clarify.question;
+      const usable = transcripts.filter((text) => !isSpokenEcho(text, prompt));
+      if (usable.length === 0) {
+        return { message: prompt, listenAgain: true };
+      }
+      const reply = classifyVoiceReplies(usable);
       if (pending.kind === "confirm" && reply === "yes") {
         voicePendingRef.current = null;
         return executeVoiceDecision(pending.decision);
@@ -1854,8 +1859,16 @@ export default function App() {
         voicePendingRef.current = null;
         return replyVoice("취소했습니다");
       }
-      if (pending.kind === "pick") {
-        for (const transcript of transcripts) {
+      if (reply === "ambiguous" || (reply === "yes" && pending.kind === "pick")) {
+        if (pending.reasked) {
+          voicePendingRef.current = null;
+          return replyVoice("취소했습니다");
+        }
+        pending.reasked = true;
+        return replyVoice(`${prompt} 다시 한번 말씀해 주세요`, true);
+      }
+      if (pending.kind === "pick" && reply === "other") {
+        for (const transcript of usable) {
           const applied = applyNameClarification(transcript, pending.clarify, voiceContext);
           if (!applied) continue;
           voicePendingRef.current = null;
@@ -1867,8 +1880,17 @@ export default function App() {
           return executeVoiceDecision(applied);
         }
       }
-      voicePendingRef.current = null;
-      heard = transcripts;
+      const next = interpretVoiceHearings(usable, voiceContext);
+      if (next.ok || (next.ok === false && next.clarify)) {
+        voicePendingRef.current = null;
+        heard = usable;
+      } else if (!pending.reasked) {
+        pending.reasked = true;
+        return replyVoice(`${prompt} 다시 한번 말씀해 주세요`, true);
+      } else {
+        voicePendingRef.current = null;
+        heard = usable;
+      }
     }
 
     const decision = interpretVoiceHearings(heard, voiceContext);

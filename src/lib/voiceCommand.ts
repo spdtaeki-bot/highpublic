@@ -226,17 +226,24 @@ export function speakKorean(text: string): Promise<void> {
   }
   return new Promise((resolve) => {
     let settled = false;
+    const started = Date.now();
+    const minMs = Math.min(6500, Math.max(800, Array.from(text).length * 150));
     const finish = () => {
       if (settled) return;
       settled = true;
-      resolve();
+      window.clearInterval(keepAlive);
+      const elapsed = Date.now() - started;
+      window.setTimeout(resolve, Math.max(0, minMs - elapsed) + 400);
     };
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = "ko-KR";
     utterance.onend = finish;
     utterance.onerror = finish;
+    const keepAlive = window.setInterval(() => {
+      if (window.speechSynthesis.speaking) window.speechSynthesis.resume();
+    }, 250);
     window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(utterance);
+    window.setTimeout(() => window.speechSynthesis.speak(utterance), 40);
     window.setTimeout(finish, 8000);
   });
 }
@@ -654,40 +661,123 @@ export function interpretVoiceCommand(
   return hearingRank(glued) > hearingRank(structured) ? glued : structured;
 }
 
-const YES_REPLIES = new Set(
-  [
-    "응",
-    "네",
-    "예",
-    "어",
-    "맞아",
-    "맞아요",
-    "맞습니다",
-    "ㅇㅇ",
-    "오케이",
-    "오케",
-    "ok",
-    "okay",
-    "그래",
-    "좋아",
-    "응응",
-    "네네",
-    "예스",
-    "웅",
-  ].map((word) => compact(word).toLowerCase()),
-);
+const YES_PHRASES = [
+  "맞습니다",
+  "맞아요",
+  "맞아",
+  "맞다",
+  "답다",
+  "어매아",
+  "어말아",
+  "오맞아",
+  "매아",
+  "오케이",
+  "오케",
+  "okay",
+  "ok",
+  "그래",
+  "좋아",
+  "예스",
+  "저장",
+  "진행해",
+  "응응",
+  "네네",
+  "ㅇㅇ",
+];
 
-const NO_REPLIES = new Set(
-  ["아니", "아니야", "아니요", "아냐", "아니오", "취소", "노"].map((word) =>
-    compact(word).toLowerCase(),
-  ),
-);
+const YES_SHORT = ["응", "네", "예", "어", "웅", "언", "엉", "해"];
 
-export function classifyVoiceReply(text: string): "yes" | "no" | "other" {
-  const key = compact(text).toLowerCase();
-  if (YES_REPLIES.has(key)) return "yes";
-  if (NO_REPLIES.has(key)) return "no";
+const NO_PHRASES = ["아니야", "아니요", "아니오", "아냐", "아니", "틀렸어", "틀려", "취소", "싫어", "아뇨"];
+
+const NO_SHORT = ["노"];
+
+export type VoiceReplyKind = "yes" | "no" | "ambiguous" | "other";
+
+function replyKey(text: string): string {
+  return compact(text).toLowerCase();
+}
+
+function hangulCount(text: string): number {
+  return Array.from(replyKey(text)).filter((ch) => {
+    const code = ch.charCodeAt(0);
+    return code >= 0xac00 && code <= 0xd7a3;
+  }).length;
+}
+
+function soundsLikePhrase(heard: string, phrase: string): boolean {
+  const left = hangulCount(heard);
+  const right = hangulCount(phrase);
+  if (left === 0 || right === 0 || left > 6) return false;
+  if (Math.abs(left - right) > 1) return false;
+  const distance = pronunciationDistance(heard, phrase);
+  const similarity = pronunciationSimilarity(heard, phrase);
+  return distance <= 1 || (distance <= 2 && similarity >= 0.65);
+}
+
+function mentions(key: string, phrases: string[]): boolean {
+  return phrases.some((phrase) => key.includes(replyKey(phrase)));
+}
+
+function mentionsShort(text: string, words: string[]): boolean {
+  const key = replyKey(text);
+  const tokens = normalize(text)
+    .toLowerCase()
+    .split(/\s+/)
+    .map((token) => replyKey(token))
+    .filter(Boolean);
+  return words.some((word) => {
+    const target = replyKey(word);
+    return key === target || tokens.includes(target);
+  });
+}
+
+export function classifyVoiceReply(text: string): VoiceReplyKind {
+  const key = replyKey(text);
+  if (!key) return "other";
+  const yesPhrase = mentions(key, YES_PHRASES);
+  const noPhrase = mentions(key, NO_PHRASES);
+  const yesShort = mentionsShort(text, YES_SHORT);
+  const noShort = mentionsShort(text, NO_SHORT);
+  const yesFuzzy =
+    !yesPhrase &&
+    !yesShort &&
+    ["어맞아", "맞아", "맞아요", "맞다", "그래", "오케이"].some((phrase) => soundsLikePhrase(key, phrase));
+  const noFuzzy =
+    !noPhrase &&
+    !noShort &&
+    ["아니야", "아니", "싫어", "취소"].some((phrase) => soundsLikePhrase(key, phrase));
+  const yes = yesPhrase || yesShort || yesFuzzy;
+  const no = noPhrase || noShort || noFuzzy;
+  if (yes && no) return "ambiguous";
+  if (no) return "no";
+  if (yes) return "yes";
   return "other";
+}
+
+export function classifyVoiceReplies(texts: string[]): VoiceReplyKind {
+  let yes = false;
+  let no = false;
+  let ambiguous = false;
+  for (const text of texts) {
+    const kind = classifyVoiceReply(text);
+    if (kind === "yes") yes = true;
+    if (kind === "no") no = true;
+    if (kind === "ambiguous") ambiguous = true;
+  }
+  if (ambiguous || (yes && no)) return "ambiguous";
+  if (no) return "no";
+  if (yes) return "yes";
+  return "other";
+}
+
+export function isSpokenEcho(heard: string, prompt: string): boolean {
+  const key = replyKey(heard);
+  if (!key) return false;
+  if (key.includes("맞습니까") || key.includes("누구입니까") || key.includes("말씀해주세요")) return true;
+  const question = replyKey(prompt);
+  if (!question) return false;
+  if (key === question) return true;
+  return hangulCount(key) >= 4 && pronunciationSimilarity(key, question) >= 0.8;
 }
 
 export function interpretVoiceHearings(
