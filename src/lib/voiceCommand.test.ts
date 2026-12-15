@@ -174,3 +174,250 @@ test("이미 초이스인 사람은 다시 초이스로 덮어쓰지 않는다",
   if (decision.ok) return;
   assert.match(decision.spoken, /이미 초이스/);
 });
+
+const crew = context([
+  person("서율"),
+  person("윤서"),
+  person("김씨"),
+]);
+
+test("여러 이름을 쉼표, 띄어쓰기, 연결어로 한 번에 초이스한다", () => {
+  const phrases = [
+    "서율 윤서 김씨 리치 초이스",
+    "서율, 윤서 리치 초이스",
+    "서율이랑 윤서 리치 초이스",
+    "서율하고 윤서 리치 초이스",
+    "서율과 윤서 리치 초이스",
+    "윤서와 김씨 리치 초이스",
+  ];
+  const expected = [
+    ["서율", "윤서", "김씨"],
+    ["서율", "윤서"],
+    ["서율", "윤서"],
+    ["서율", "윤서"],
+    ["서율", "윤서"],
+    ["윤서", "김씨"],
+  ];
+  phrases.forEach((phrase, index) => {
+    const decision = interpretVoiceCommand(phrase, crew);
+    assert.equal(decision.ok, true, phrase);
+    if (!decision.ok) return;
+    assert.equal(decision.action, "choice");
+    assert.deepEqual(decision.staffNames, expected[index]);
+    assert.equal(decision.establishmentName, "리치");
+    assert.equal(
+      decision.spoken,
+      `${expected[index].join(", ")}, 리치, 초이스 완료`,
+    );
+  });
+});
+
+test("이름 끝 조사는 떼고, 동작 앞의 단어는 가게로 본다", () => {
+  const decision = interpretVoiceCommand("서율이 윤서는 리치 초이스", crew);
+  assert.equal(decision.ok, true);
+  if (!decision.ok) return;
+  assert.deepEqual(decision.staffNames, ["서율", "윤서"]);
+  assert.equal(decision.establishmentName, "리치");
+});
+
+test("같은 사람을 두 번 말하면 한 번만 남긴다", () => {
+  const decision = interpretVoiceCommand("서율 서율 윤서 리치 초이스", crew);
+  assert.equal(decision.ok, true);
+  if (!decision.ok) return;
+  assert.deepEqual(decision.staffNames, ["서율", "윤서"]);
+});
+
+test("여러 명 중 한 명이라도 없거나 애매하면 아무도 저장하지 않는다", () => {
+  const missing = interpretVoiceCommand("서율 없는사람 리치 초이스", crew);
+  assert.equal(missing.ok, false);
+  if (!missing.ok) {
+    assert.match(missing.spoken, /없는사람/);
+    assert.match(missing.spoken, /다시 말해 주세요/);
+  }
+
+  const ambiguousRoster = context([
+    person("서율"),
+    person("하퍼 민주"),
+    person("커피 민주"),
+  ]);
+  const ambiguous = interpretVoiceCommand("서율 민주 리치 초이스", ambiguousRoster);
+  assert.equal(ambiguous.ok, false);
+  if (!ambiguous.ok) assert.match(ambiguous.spoken, /민주/);
+});
+
+test("이미 초이스인 사람이 섞이면 초이스를 저장하지 않는다", () => {
+  const roster = context([
+    person("서율", { inChoice: true, choiceEstablishment: "홍콩" }),
+    person("윤서"),
+  ]);
+  const decision = interpretVoiceCommand("서율 윤서 리치 초이스", roster);
+  assert.equal(decision.ok, false);
+  if (decision.ok) return;
+  assert.match(decision.spoken, /서율/);
+  assert.match(decision.spoken, /이미 초이스/);
+});
+
+test("초이스 취소는 취소라고 말할 때만 하고, 초이스가 아닌 사람이 섞이면 아무도 취소하지 않는다", () => {
+  const roster = context([
+    person("서율", { inChoice: true, choiceEstablishment: "리치" }),
+    person("윤서", { inChoice: true, choiceEstablishment: "리치" }),
+    person("김씨"),
+  ]);
+  const cancelled = interpretVoiceCommand("서율 윤서 초이스 취소", roster);
+  assert.equal(cancelled.ok, true);
+  if (cancelled.ok) {
+    assert.equal(cancelled.action, "cancel-choice");
+    assert.deepEqual(cancelled.staffNames, ["서율", "윤서"]);
+    assert.equal(cancelled.spoken, "서율, 윤서, 초이스 취소 완료");
+  }
+
+  const mixed = interpretVoiceCommand("서율 김씨 초이스 취소", roster);
+  assert.equal(mixed.ok, false);
+  if (!mixed.ok) assert.match(mixed.spoken, /김씨/);
+
+  const stillChoice = interpretVoiceCommand("서율 리치 초이스", roster);
+  assert.equal(stillChoice.ok, false);
+  if (!stillChoice.ok) assert.match(stillChoice.spoken, /이미 초이스/);
+});
+
+test("여러 명 진행은 모두 초이스이고 가게가 같을 때만 한다", () => {
+  const ready = context([
+    person("서율", { inChoice: true, choiceEstablishment: "리치" }),
+    person("윤서", { inChoice: true, choiceEstablishment: "리치" }),
+  ]);
+  const decision = interpretVoiceCommand("서율 윤서 진행", ready);
+  assert.equal(decision.ok, true);
+  if (decision.ok) {
+    assert.equal(decision.action, "progress");
+    assert.deepEqual(decision.staffNames, ["서율", "윤서"]);
+    assert.equal(decision.establishmentName, "리치");
+    assert.equal(decision.spoken, "서율, 윤서, 리치, 진행 완료");
+  }
+
+  const mixed = context([
+    person("서율", { inChoice: true, choiceEstablishment: "리치" }),
+    person("윤서"),
+  ]);
+  const blocked = interpretVoiceCommand("서율 윤서 진행", mixed);
+  assert.equal(blocked.ok, false);
+  if (!blocked.ok) assert.match(blocked.spoken, /윤서/);
+
+  const differentStores = context([
+    person("서율", { inChoice: true, choiceEstablishment: "리치" }),
+    person("윤서", { inChoice: true, choiceEstablishment: "홍콩" }),
+  ]);
+  const mismatch = interpretVoiceCommand("서율 윤서 진행", differentStores);
+  assert.equal(mismatch.ok, false);
+  if (!mismatch.ok) assert.match(mismatch.spoken, /가게/);
+});
+
+test("여러 명 튕김은 상태가 같아야 하고, 대기 중이면 가게가 있어야 한다", () => {
+  const chosen = context([
+    person("서율", { inChoice: true, choiceEstablishment: "홍콩" }),
+    person("윤서", { inChoice: true, choiceEstablishment: "홍콩" }),
+  ]);
+  const fromChoice = interpretVoiceCommand("서율 윤서 튕김", chosen);
+  assert.equal(fromChoice.ok, true);
+  if (fromChoice.ok) {
+    assert.equal(fromChoice.action, "bounce-choice");
+    assert.equal(fromChoice.establishmentName, "홍콩");
+    assert.equal(fromChoice.spoken, "서율, 윤서, 홍콩, 튕김 완료");
+  }
+
+  const typed = interpretVoiceCommand("서율 팅김", chosen);
+  assert.equal(typed.ok, true);
+
+  const mixed = context([
+    person("서율", { inChoice: true, choiceEstablishment: "홍콩" }),
+    person("윤서"),
+  ]);
+  const blocked = interpretVoiceCommand("서율 윤서 튕김", mixed);
+  assert.equal(blocked.ok, false);
+  if (!blocked.ok) assert.match(blocked.spoken, /같은 상태/);
+
+  const waiting = interpretVoiceCommand("서율 윤서 튕김", crew);
+  assert.equal(waiting.ok, false);
+  if (!waiting.ok) assert.match(waiting.spoken, /가게/);
+
+  const named = interpretVoiceCommand("서율 윤서 리치 튕김", crew);
+  assert.equal(named.ok, true);
+  if (named.ok) {
+    assert.equal(named.action, "bounce-new");
+    assert.deepEqual(named.staffNames, ["서율", "윤서"]);
+    assert.equal(named.establishmentName, "리치");
+  }
+
+  const ongoing = context([
+    person("서율", { ongoingEstablishment: "홍콩" }),
+    person("윤서", { ongoingEstablishment: "리치" }),
+  ]);
+  const fromOngoing = interpretVoiceCommand("서율 윤서 튕김", ongoing);
+  assert.equal(fromOngoing.ok, true);
+  if (fromOngoing.ok) {
+    assert.equal(fromOngoing.action, "bounce-ongoing");
+    assert.deepEqual(fromOngoing.staffNames, ["서율", "윤서"]);
+  }
+});
+
+test("말한 시각은 초이스와 종료에 쓰고, 없으면 시각을 비워 둔다", () => {
+  const atTen = interpretVoiceCommand("서율 윤서 10시 20분 리치 초이스", crew);
+  assert.equal(atTen.ok, true);
+  if (atTen.ok) {
+    assert.equal(atTen.time, "10:20");
+    assert.deepEqual(atTen.staffNames, ["서율", "윤서"]);
+    assert.equal(atTen.establishmentName, "리치");
+  }
+
+  const evening = interpretVoiceCommand("서율 오후 10시 리치 초이스", crew);
+  assert.equal(evening.ok, true);
+  if (evening.ok) assert.equal(evening.time, "22:00");
+
+  const ongoing = context([
+    person("서율", { ongoingEstablishment: "리치" }),
+    person("윤서", { ongoingEstablishment: "리치" }),
+  ]);
+  const finished = interpretVoiceCommand("서율 윤서 10시 20분 종료", ongoing);
+  assert.equal(finished.ok, true);
+  if (finished.ok) {
+    assert.equal(finished.action, "finish");
+    assert.equal(finished.time, "10:20");
+    assert.equal(finished.spoken, "서율, 윤서, 종료 완료");
+  }
+
+  const plain = interpretVoiceCommand("서율 진행끝", ongoing);
+  assert.equal(plain.ok, true);
+  if (plain.ok) {
+    assert.equal(plain.action, "finish");
+    assert.equal(plain.time, undefined);
+  }
+
+  const notOngoing = interpretVoiceCommand("서율 윤서 종료", crew);
+  assert.equal(notOngoing.ok, false);
+  if (!notOngoing.ok) assert.match(notOngoing.spoken, /진행 중/);
+});
+
+test("퇴근과 복귀는 모두 그 상태일 때만 한다", () => {
+  const working = context([person("서율"), person("윤서", { off: true })]);
+  const off = interpretVoiceCommand("서율 윤서 퇴근", working);
+  assert.equal(off.ok, false);
+  if (!off.ok) assert.match(off.spoken, /윤서/);
+
+  const ready = interpretVoiceCommand("서율 퇴근", crew);
+  assert.equal(ready.ok, true);
+  if (ready.ok) {
+    assert.equal(ready.action, "off");
+    assert.equal(ready.spoken, "서율, 퇴근 완료");
+  }
+
+  const away = context([person("서율", { off: true }), person("윤서", { off: true })]);
+  const back = interpretVoiceCommand("서율 윤서 복귀", away);
+  assert.equal(back.ok, true);
+  if (back.ok) {
+    assert.equal(back.action, "return");
+    assert.deepEqual(back.staffNames, ["서율", "윤서"]);
+  }
+
+  const stillWorking = interpretVoiceCommand("서율 복귀", crew);
+  assert.equal(stillWorking.ok, false);
+  if (!stillWorking.ok) assert.match(stillWorking.spoken, /퇴근/);
+});

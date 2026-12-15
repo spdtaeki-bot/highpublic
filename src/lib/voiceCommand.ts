@@ -10,6 +10,8 @@ export interface VoiceRosterPerson {
   inChoice: boolean;
   choiceEstablishment?: string;
   ongoingEstablishment?: string;
+  /** 오늘 퇴근 처리된 사람. 없으면 퇴근 전으로 본다. */
+  off?: boolean;
 }
 
 export interface VoiceContext {
@@ -19,19 +21,31 @@ export interface VoiceContext {
 
 export type VoiceActionKind =
   | "choice"
+  | "cancel-choice"
   | "progress"
   | "bounce-choice"
   | "bounce-ongoing"
-  | "bounce-new";
+  | "bounce-new"
+  | "bounce-split"
+  | "finish"
+  | "off"
+  | "return";
 
 export type VoiceDecision =
   | { ok: false; spoken: string }
   | {
       ok: true;
       action: VoiceActionKind;
+      /** 한 명일 때의 기존 필드. 여러 명이면 첫 사람. */
       staffName: string;
       speechName: string;
+      staffNames: string[];
+      speechNames: string[];
       establishmentName: string;
+      /** 말에서 고른 시각. 없으면 화면이 현재 시각을 쓴다. */
+      time?: string;
+      ongoingNames?: string[];
+      waitingNames?: string[];
       spoken: string;
     };
 
@@ -71,7 +85,13 @@ const JONG = [
 const MATCH_THRESHOLD = 0.75;
 const AMBIGUOUS_GAP = 0.1;
 
-const ACTION_FORMS: { action: "choice" | "progress" | "bounce"; forms: string[] }[] = [
+type SpokenAction = "choice" | "cancel-choice" | "progress" | "bounce" | "finish" | "off" | "return";
+
+const ACTION_FORMS: { action: SpokenAction; forms: string[] }[] = [
+  {
+    action: "cancel-choice",
+    forms: ["초이스를취소", "초이스취소해", "초이스취소요", "초이스취소"],
+  },
   {
     action: "choice",
     forms: ["초이스요", "쵸이스요", "초이쓰", "초이즈", "쵸이스", "초이스"],
@@ -81,6 +101,9 @@ const ACTION_FORMS: { action: "choice" | "progress" | "bounce"; forms: string[] 
     action: "bounce",
     forms: ["튕김요", "팅김요", "튕겼어", "튕겨", "튕김", "팅김"],
   },
+  { action: "finish", forms: ["진행종료", "진행끝", "종료해", "종료요", "종료"] },
+  { action: "off", forms: ["퇴근해", "퇴근요", "퇴근"] },
+  { action: "return", forms: ["복귀해", "복귀요", "복귀"] },
 ];
 
 export function collectVoiceAliases(
@@ -131,9 +154,46 @@ export function interpretVoiceCommand(
     return { ok: false, spoken: "이름을 말하지 않았습니다. 다시 말해 주세요" };
   }
 
-  const staffHit = matchStaff(action.remainder, context.staff);
+  const spaced = removeTrailingCompact(normalize(transcript), compactText.slice(-action.consumed));
+  const clock = extractTime(spaced);
+  if (clock.error) return { ok: false, spoken: clock.error };
+
+  const tokens = splitPieces(clock.rest);
+  if (tokens.length <= 1) {
+    const single = interpretSingle(action.action, compact(clock.rest), context);
+    if (!single.ok || !clock.time) return single;
+    return { ...single, time: clock.time };
+  }
+
+  const store = peelStore(tokens, context.establishments);
+  if (store.status === "many") {
+    return { ok: false, spoken: "가게가 여러 곳과 비슷합니다. 다시 말해 주세요" };
+  }
+  const nameTokens = store.status === "one" ? tokens.slice(0, -store.count) : tokens;
+  if (nameTokens.length === 0) {
+    return { ok: false, spoken: "이름을 말하지 않았습니다. 다시 말해 주세요" };
+  }
+  const resolved = resolvePeople(nameTokens, context.staff);
+  if (resolved.ok === false) return { ok: false, spoken: resolved.spoken };
+
+  return decideGroup(
+    action.action,
+    resolved.people,
+    store.status === "one" ? store.name : "",
+    clock.time,
+  );
+}
+
+function interpretSingle(
+  action: SpokenAction,
+  remainder: string,
+  context: VoiceContext,
+): VoiceDecision {
+  if (!remainder) return { ok: false, spoken: "이름을 말하지 않았습니다. 다시 말해 주세요" };
+
+  const staffHit = matchStaff(remainder, context.staff);
   if (staffHit.status === "none") {
-    const heard = heardName(transcript, action.consumed);
+    const heard = stripNameParticle(remainder).slice(0, 8) || remainder.slice(0, 4);
     return {
       ok: false,
       spoken: heard
@@ -153,11 +213,8 @@ export function interpretVoiceCommand(
 
   const person = staffHit.hit.person;
   const speechName = staffHit.hit.speechName;
-  const storeQuery = stripFiller(action.remainder.slice(staffHit.hit.consumed));
-  const store = storeQuery
-    ? matchCatalog(storeQuery, context.establishments)
-    : null;
-
+  const storeQuery = stripFiller(remainder.slice(staffHit.hit.consumed));
+  const store = storeQuery ? matchCatalog(storeQuery, context.establishments) : null;
   if (storeQuery && store?.status === "none") {
     return {
       ok: false,
@@ -167,85 +224,450 @@ export function interpretVoiceCommand(
   if (storeQuery && store?.status === "many") {
     return { ok: false, spoken: "가게가 여러 곳과 비슷합니다. 다시 말해 주세요" };
   }
-
   const spokenStore = store?.status === "one" ? store.name : "";
+  return decideGroup(action, [{ person, speechName }], spokenStore, undefined);
+}
 
-  if (action.action === "choice") {
+function decideGroup(
+  action: SpokenAction,
+  people: ResolvedPerson[],
+  spokenStore: string,
+  time: string | undefined,
+): VoiceDecision {
+  const unique: ResolvedPerson[] = [];
+  const seen = new Set<string>();
+  for (const person of people) {
+    if (seen.has(person.person.name)) continue;
+    seen.add(person.person.name);
+    unique.push(person);
+  }
+  const names = unique.map((person) => person.speechName);
+
+  if (action === "choice") {
     if (!spokenStore) {
       return { ok: false, spoken: "가게 이름을 말하지 않았습니다. 다시 말해 주세요" };
     }
-    // 이미 초이스인 사람의 초이스 버튼은 새 초이스가 아니라 취소로 바뀐다.
-    // 가게 이름이 포함된 말은 취소가 아니므로 덮어쓰거나 지우지 않는다.
-    if (person.inChoice) {
+    // 이미 초이스인 사람이 섞이면 버튼은 새 초이스 대신 취소로 바뀐다.
+    // 가게가 있는 말은 취소가 아니므로, 한 명이라도 초이스면 아무도 저장하지 않는다.
+    const already = unique.filter((person) => person.person.inChoice);
+    if (already.length > 0) {
       return {
         ok: false,
-        spoken: `${speechName}${topicParticle(speechName)} 이미 초이스 상태입니다`,
+        spoken: `${listWithTopic(already.map((person) => person.speechName))} 이미 초이스 상태입니다`,
       };
     }
-    return accept("choice", person.name, speechName, spokenStore, "초이스");
+    return accept("choice", unique, spokenStore, "초이스", time);
   }
 
-  if (action.action === "progress") {
-    if (!person.inChoice) {
+  if (action === "cancel-choice") {
+    const missing = unique.filter((person) => !person.person.inChoice);
+    if (missing.length > 0) {
       return {
         ok: false,
-        spoken: `${speechName}${topicParticle(speechName)} 초이스 상태가 아닙니다. 초이스 상태인 직원만 진행할 수 있습니다`,
+        spoken: `${listWithTopic(missing.map((person) => person.speechName))} 초이스 상태가 아닙니다`,
       };
     }
-    const establishment = spokenStore || person.choiceEstablishment?.trim() || "";
+    return accept("cancel-choice", unique, "", "초이스 취소", time);
+  }
+
+  if (action === "progress") {
+    const missing = unique.filter((person) => !person.person.inChoice);
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        spoken: `${listWithTopic(missing.map((person) => person.speechName))} 초이스 상태가 아닙니다. 초이스 상태인 직원만 진행할 수 있습니다`,
+      };
+    }
+    const choiceStores = unique
+      .map((person) => person.person.choiceEstablishment?.trim() || "")
+      .filter(Boolean);
+    const distinct = Array.from(new Set(choiceStores));
+    if (distinct.length > 1) {
+      return {
+        ok: false,
+        spoken: "초이스 가게가 서로 다릅니다. 같은 가게인 사람만 진행할 수 있습니다",
+      };
+    }
+    const establishment = spokenStore || distinct[0] || "";
     if (!establishment) {
       return { ok: false, spoken: "가게 이름을 말하지 않았습니다. 다시 말해 주세요" };
     }
-    return accept("progress", person.name, speechName, establishment, "진행");
+    return accept("progress", unique, establishment, "진행", time);
   }
 
-  if (person.inChoice) {
-    const establishment = spokenStore || person.choiceEstablishment?.trim() || "";
+  if (action === "finish") {
+    const missing = unique.filter((person) => !person.person.ongoingEstablishment?.trim());
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        spoken: `${listWithTopic(missing.map((person) => person.speechName))} 진행 중이 아닙니다`,
+      };
+    }
+    return accept("finish", unique, "", "종료", time);
+  }
+
+  if (action === "off") {
+    const already = unique.filter((person) => person.person.off);
+    if (already.length > 0) {
+      return {
+        ok: false,
+        spoken: `${listWithTopic(already.map((person) => person.speechName))} 이미 퇴근했습니다`,
+      };
+    }
+    return accept("off", unique, "", "퇴근", time);
+  }
+
+  if (action === "return") {
+    const working = unique.filter((person) => !person.person.off);
+    if (working.length > 0) {
+      return {
+        ok: false,
+        spoken: `${listWithTopic(working.map((person) => person.speechName))} 퇴근 상태가 아닙니다`,
+      };
+    }
+    return accept("return", unique, "", "복귀", time);
+  }
+
+  const inChoice = unique.filter((person) => person.person.inChoice);
+  const notChoice = unique.filter((person) => !person.person.inChoice);
+  if (inChoice.length > 0 && notChoice.length > 0) {
+    return {
+      ok: false,
+      spoken: `${listWithTopic(inChoice.map((person) => person.speechName))} 초이스 상태이고 ${listWithTopic(notChoice.map((person) => person.speechName))} 초이스 상태가 아닙니다. 같은 상태의 인원만 튕김할 수 있습니다`,
+    };
+  }
+
+  if (inChoice.length > 0) {
+    const choiceStores = inChoice
+      .map((person) => person.person.choiceEstablishment?.trim() || "")
+      .filter(Boolean);
+    const distinct = Array.from(new Set(choiceStores));
+    if (distinct.length > 1) {
+      return {
+        ok: false,
+        spoken: "초이스 가게가 서로 다릅니다. 같은 가게인 사람만 튕김할 수 있습니다",
+      };
+    }
+    const establishment = spokenStore || distinct[0] || "";
     if (!establishment) {
       return { ok: false, spoken: "가게 이름을 말하지 않았습니다. 다시 말해 주세요" };
     }
-    return accept("bounce-choice", person.name, speechName, establishment, "튕김");
+    return accept("bounce-choice", unique, establishment, "튕김", time);
   }
 
-  if (person.ongoingEstablishment?.trim()) {
-    return accept(
-      "bounce-ongoing",
-      person.name,
-      speechName,
-      person.ongoingEstablishment.trim(),
-      "튕김",
-    );
-  }
-
-  if (!spokenStore) {
+  const ongoing = notChoice.filter((person) => person.person.ongoingEstablishment?.trim());
+  const waiting = notChoice.filter((person) => !person.person.ongoingEstablishment?.trim());
+  if (waiting.length > 0 && !spokenStore) {
     return { ok: false, spoken: "가게 이름을 말하지 않았습니다. 다시 말해 주세요" };
   }
-  return accept("bounce-new", person.name, speechName, spokenStore, "튕김");
+  if (ongoing.length > 0 && waiting.length > 0) {
+    return accept("bounce-split", unique, spokenStore, "튕김", time, {
+      ongoingNames: ongoing.map((person) => person.person.name),
+      waitingNames: waiting.map((person) => person.person.name),
+    });
+  }
+  if (ongoing.length > 0) {
+    const stores = Array.from(
+      new Set(ongoing.map((person) => person.person.ongoingEstablishment?.trim() || "").filter(Boolean)),
+    );
+    return accept("bounce-ongoing", unique, stores.length === 1 ? stores[0] : "", "튕김", time);
+  }
+  return accept("bounce-new", unique, spokenStore, "튕김", time);
+}
+
+interface ResolvedPerson {
+  person: VoiceRosterPerson;
+  speechName: string;
 }
 
 function accept(
   action: VoiceActionKind,
-  staffName: string,
-  speechName: string,
+  people: ResolvedPerson[],
   establishmentName: string,
   label: string,
+  time: string | undefined,
+  extra?: { ongoingNames?: string[]; waitingNames?: string[] },
 ): VoiceDecision {
+  const speechNames = people.map((person) => person.speechName);
+  const staffNames = people.map((person) => person.person.name);
+  const spoken = establishmentName
+    ? `${speechNames.join(", ")}, ${establishmentName}, ${label} 완료`
+    : `${speechNames.join(", ")}, ${label} 완료`;
   return {
     ok: true,
     action,
-    staffName,
-    speechName,
+    staffName: staffNames[0],
+    speechName: speechNames[0],
+    staffNames,
+    speechNames,
     establishmentName,
-    spoken: `${speechName}, ${establishmentName}, ${label} 완료`,
+    time,
+    ongoingNames: extra?.ongoingNames,
+    waitingNames: extra?.waitingNames,
+    spoken,
   };
 }
 
+function resolvePeople(
+  tokens: string[],
+  roster: VoiceRosterPerson[],
+): { ok: true; people: ResolvedPerson[] } | { ok: false; spoken: string } {
+  const people: ResolvedPerson[] = [];
+  const problems: string[] = [];
+  let index = 0;
+  while (index < tokens.length) {
+    let chosen: { person: VoiceRosterPerson; speechName: string; span: number; score: number } | null =
+      null;
+    let ambiguous: { speechName: string; span: number } | null = null;
+    const maxSpan = Math.min(3, tokens.length - index);
+    for (let span = maxSpan; span >= 1; span -= 1) {
+      const raw = tokens.slice(index, index + span).join("");
+      const hit = matchNameQuery(raw, roster);
+      if (hit.status === "one" && hit.score === 1) {
+        chosen = { person: hit.person, speechName: hit.speechName, span, score: 1 };
+        break;
+      }
+      if (hit.status === "many" && !ambiguous) {
+        ambiguous = { speechName: hit.speechName, span };
+      }
+      if (hit.status === "one" && !chosen) {
+        chosen = { person: hit.person, speechName: hit.speechName, span, score: hit.score };
+      }
+    }
+    if (chosen && (chosen.score === 1 || !ambiguous)) {
+      people.push({ person: chosen.person, speechName: chosen.speechName });
+      index += chosen.span;
+      continue;
+    }
+    if (ambiguous) {
+      problems.push(`${ambiguous.speechName}${subjectParticle(ambiguous.speechName)} 여러 명입니다`);
+      index += ambiguous.span;
+      continue;
+    }
+    const heard = stripNameParticle(tokens[index]) || tokens[index];
+    problems.push(`${heard}${objectParticle(heard)} 찾지 못했습니다`);
+    index += 1;
+  }
+  if (problems.length > 0) {
+    return { ok: false, spoken: `${problems.join(". ")}. 다시 말해 주세요` };
+  }
+  if (people.length === 0) {
+    return { ok: false, spoken: "이름을 말하지 않았습니다. 다시 말해 주세요" };
+  }
+  return { ok: true, people };
+}
+
+function peelStore(
+  tokens: string[],
+  establishments: string[],
+): { status: "none" } | { status: "many" } | { status: "one"; name: string; count: number } {
+  let best: { name: string; count: number; score: number } | null = null;
+  const limit = Math.min(3, tokens.length - 1);
+  for (let count = limit; count >= 1; count -= 1) {
+    const chunk = tokens.slice(-count);
+    for (const query of storeQueries(chunk)) {
+      const match = matchCatalog(query, establishments);
+      if (match.status === "many" && count === 1 && !best) {
+        return { status: "many" };
+      }
+      if (match.status !== "one") continue;
+      if (
+        !best ||
+        match.score > best.score + 0.001 ||
+        (Math.abs(match.score - best.score) <= 0.001 && count > best.count)
+      ) {
+        best = { name: match.name, count, score: match.score };
+      }
+    }
+  }
+  if (!best) return { status: "none" };
+  return { status: "one", name: best.name, count: best.count };
+}
+
+function storeQueries(chunk: string[]): string[] {
+  const joined = compact(chunk.join(""));
+  const queries = new Set<string>([joined, chunk.join(" ")]);
+  const stripped = joined.replace(/(으로|에서|로|에|요|좀)+$/g, "");
+  if (stripped.length >= 1) queries.add(stripped);
+  return Array.from(queries).filter(Boolean);
+}
+
+function matchNameQuery(
+  raw: string,
+  roster: VoiceRosterPerson[],
+):
+  | { status: "one"; person: VoiceRosterPerson; speechName: string; score: number }
+  | { status: "many"; speechName: string }
+  | { status: "none" } {
+  const full = scoreName(compact(raw), roster);
+  const strippedText = stripNameParticle(compact(raw));
+  const stripped = strippedText === compact(raw) ? full : scoreName(strippedText, roster);
+  if (full.status === "one" && full.score === 1) return full;
+  if (stripped.status === "one" && stripped.score === 1) return stripped;
+  if (full.status === "many" || stripped.status === "many") {
+    const many = stripped.status === "many" ? stripped : full;
+    return many.status === "many" ? many : { status: "many", speechName: "" };
+  }
+  const options = [full, stripped].filter(
+    (hit): hit is { status: "one"; person: VoiceRosterPerson; speechName: string; score: number } =>
+      hit.status === "one",
+  );
+  if (options.length === 0) return { status: "none" };
+  options.sort((a, b) => b.score - a.score);
+  if (
+    options.length > 1 &&
+    options[0].person.name !== options[1].person.name &&
+    options[0].score - options[1].score < AMBIGUOUS_GAP
+  ) {
+    return { status: "many", speechName: options[0].speechName };
+  }
+  return options[0];
+}
+
+function scoreName(
+  needle: string,
+  roster: VoiceRosterPerson[],
+):
+  | { status: "one"; person: VoiceRosterPerson; speechName: string; score: number }
+  | { status: "many"; speechName: string }
+  | { status: "none" } {
+  if (needle.length < 2) return { status: "none" };
+  const hits: { person: VoiceRosterPerson; score: number; speechName: string }[] = [];
+  for (const person of roster) {
+    let best = 0;
+    let aliasUsed = needle;
+    for (const aliasRaw of person.aliases) {
+      const alias = compact(aliasRaw);
+      if (alias.length < 2 || Math.abs(alias.length - needle.length) > 2) continue;
+      const score = alias === needle ? 1 : jamoSimilarity(needle, alias);
+      if (score > best) {
+        best = score;
+        aliasUsed = alias;
+      }
+    }
+    if (best < MATCH_THRESHOLD) continue;
+    hits.push({ person, score: best, speechName: shortSpeechName(person, aliasUsed) });
+  }
+  if (hits.length === 0) return { status: "none" };
+  hits.sort((a, b) => b.score - a.score);
+  const best = hits[0];
+  if (best.score === 1) {
+    const exact = hits.filter((hit) => hit.score === 1);
+    if (new Set(exact.map((hit) => hit.person.name)).size > 1) {
+      return { status: "many", speechName: best.speechName };
+    }
+    return { status: "one", ...best };
+  }
+  const rival = hits.find(
+    (hit) => hit.person.name !== best.person.name && best.score - hit.score < AMBIGUOUS_GAP,
+  );
+  if (rival) return { status: "many", speechName: best.speechName };
+  return { status: "one", ...best };
+}
+
+function splitPieces(text: string): string[] {
+  return text
+    .split(/\s+/)
+    .flatMap((token) => token.split(/이랑|하고|랑|과|와/))
+    .map((token) => token.trim())
+    .filter((token) => token.length > 0);
+}
+
+function stripNameParticle(token: string): string {
+  const value = compact(token);
+  for (const particle of ["이랑", "하고", "랑", "은", "는", "을", "를", "과", "와", "이", "가", "도", "만"]) {
+    if (value.endsWith(particle) && value.length - particle.length >= 2) {
+      return value.slice(0, -particle.length);
+    }
+  }
+  return value;
+}
+
+function listWithTopic(names: string[]): string {
+  if (names.length === 0) return "";
+  const last = names[names.length - 1];
+  return `${names.join(", ")}${topicParticle(last)}`;
+}
+
+function extractTime(text: string): { time?: string; rest: string; error?: string } {
+  const pattern =
+    /(오전|오후)?\s*(\d{1,2}|열두|열한|스물|스무|이십|십이|십일|열|십|아홉|여덟|일곱|여섯|다섯|네|세|두|한|구|팔|칠|육|오|사|삼|이|일)\s*시(?:\s*반|\s*(\d{1,2}|오십|사십|삼십|이십|십|쉰|마흔|서른|스물|스무|열|[가-힣]{1,3})\s*분)?/g;
+  const matches = Array.from(text.matchAll(pattern));
+  if (matches.length > 1) {
+    return { rest: text, error: "시각이 여러 번입니다. 다시 말해 주세요" };
+  }
+  if (matches.length === 0) return { rest: text };
+  const match = matches[0];
+  const parsed = toClock(match[1], match[2], match[0].includes("반") ? "반" : match[3]);
+  if (!parsed) return { rest: text, error: "시각을 알아듣지 못했습니다. 다시 말해 주세요" };
+  const rest = `${text.slice(0, match.index)} ${text.slice((match.index || 0) + match[0].length)}`
+    .replace(/\s+/g, " ")
+    .trim();
+  return { time: parsed, rest };
+}
+
+function toClock(meridiem: string | undefined, hourRaw: string, minuteRaw: string | undefined): string | null {
+  let hour = parseKoreanNumber(hourRaw);
+  if (hour == null) return null;
+  let minute = 0;
+  if (minuteRaw) {
+    const parsedMinute = minuteRaw === "반" ? 30 : parseKoreanNumber(minuteRaw);
+    if (parsedMinute == null) return null;
+    minute = parsedMinute;
+  }
+  if (meridiem === "오후" && hour < 12) hour += 12;
+  if (meridiem === "오전" && hour === 12) hour = 0;
+  if (hour > 23 || minute > 59) return null;
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+function parseKoreanNumber(raw: string): number | null {
+  if (/^\d+$/.test(raw)) return Number(raw);
+  const ones: Record<string, number> = {
+    영: 0, 공: 0, 일: 1, 한: 1, 이: 2, 두: 2, 삼: 3, 세: 3, 사: 4, 네: 4,
+    오: 5, 다섯: 5, 육: 6, 여섯: 6, 칠: 7, 일곱: 7, 팔: 8, 여덟: 8, 구: 9, 아홉: 9,
+  };
+  const exact: Record<string, number> = {
+    ...ones,
+    십: 10, 열: 10, 십일: 11, 열한: 11, 십이: 12, 열두: 12,
+    이십: 20, 스무: 20, 스물: 20, 삼십: 30, 서른: 30, 사십: 40, 마흔: 40, 오십: 50, 쉰: 50,
+    이십일: 21, 이십이: 22, 이십삼: 23,
+  };
+  if (raw in exact) return exact[raw];
+  const tens: Array<[string, number]> = [
+    ["오십", 50], ["사십", 40], ["삼십", 30], ["이십", 20], ["십", 10],
+    ["쉰", 50], ["마흔", 40], ["서른", 30], ["스물", 20], ["스무", 20], ["열", 10],
+  ];
+  for (const [prefix, value] of tens) {
+    if (!raw.startsWith(prefix)) continue;
+    const rest = raw.slice(prefix.length);
+    if (!rest) return value;
+    if (rest in ones) return value + ones[rest];
+  }
+  return null;
+}
+
+function removeTrailingCompact(spaced: string, actionCompact: string): string {
+  let end = spaced.length;
+  let built = "";
+  for (let index = spaced.length - 1; index >= 0 && built.length < actionCompact.length; index -= 1) {
+    if (/\s/.test(spaced[index])) {
+      end = index;
+      continue;
+    }
+    built = spaced[index] + built;
+    end = index;
+  }
+  if (built !== actionCompact && built.length !== actionCompact.length) return spaced;
+  return spaced.slice(0, end).trim();
+}
+
 function stripAction(compactText: string): {
-  action: "choice" | "progress" | "bounce";
+  action: SpokenAction;
   remainder: string;
   consumed: number;
 } | null {
-  let exact: { action: "choice" | "progress" | "bounce"; consumed: number } | null = null;
+  let exact: { action: SpokenAction; consumed: number } | null = null;
   for (const group of ACTION_FORMS) {
     for (const form of group.forms) {
       if (!compactText.endsWith(form)) continue;
@@ -263,7 +685,7 @@ function stripAction(compactText: string): {
     };
   }
 
-  let best: { action: "choice" | "progress" | "bounce"; score: number; consumed: number } | null =
+  let best: { action: SpokenAction; score: number; consumed: number } | null =
     null;
   let runnerUp = 0;
   for (const length of [4, 3, 2]) {
