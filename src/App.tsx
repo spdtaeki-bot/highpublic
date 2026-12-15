@@ -1779,6 +1779,25 @@ export default function App() {
           return spoken;
         }
         await commitChoiceAction("PROGRESS", names, decision.establishmentName, now);
+      } else if (decision.action === "progress-direct") {
+        const absent = names.filter((name) => !isStaffClockedIn(name));
+        if (absent.length > 0) {
+          const spoken = `${absent.join(", ")}은(는) 출근 등록이 되어 있지 않아 진행할 수 없습니다`;
+          speakKorean(spoken);
+          return spoken;
+        }
+        await commitChoice(names, decision.establishmentName, now);
+        try {
+          await commitChoiceAction("PROGRESS", names, decision.establishmentName, now);
+        } catch (error) {
+          setRawActiveChoices((current) => applyChoiceRemoval(current, names));
+          try {
+            await removeActiveChoicesMultiple(selectedDate, names);
+          } catch (undoError) {
+            console.error("바로 진행 되돌림 오류:", undoError);
+          }
+          throw error;
+        }
       } else if (decision.action === "bounce-choice") {
         await commitChoiceAction("BOUNCE", names, decision.establishmentName, now);
       } else if (decision.action === "bounce-ongoing" || decision.action === "bounce-split") {

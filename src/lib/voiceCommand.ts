@@ -23,6 +23,7 @@ export type VoiceActionKind =
   | "choice"
   | "cancel-choice"
   | "progress"
+  | "progress-direct"
   | "bounce-choice"
   | "bounce-ongoing"
   | "bounce-new"
@@ -99,9 +100,46 @@ const ACTION_FORMS: { action: SpokenAction; forms: string[] }[] = [
   { action: "progress", forms: ["진행해요", "진행해", "진행요", "진행"] },
   {
     action: "bounce",
-    forms: ["튕김요", "팅김요", "튕겼어", "튕겨", "튕김", "팅김"],
+    forms: [
+      "튕김요",
+      "팅김요",
+      "튕겼어",
+      "팅겼어",
+      "튕겼",
+      "팅겼",
+      "튕겨",
+      "팅겨",
+      "띵김",
+      "딩김",
+      "튕김",
+      "팅김",
+      "티니",
+      "튕이",
+      "팅이",
+      "띵",
+      "튕",
+      "팅",
+      "딩",
+      "틴",
+    ],
   },
-  { action: "finish", forms: ["진행종료", "진행끝", "종료해", "종료요", "종료"] },
+  {
+    action: "finish",
+    forms: [
+      "진행종료",
+      "진행끝",
+      "끝났어",
+      "끝났다",
+      "끝났음",
+      "종료해",
+      "종료요",
+      "끝냈",
+      "끝났",
+      "끝남",
+      "종료",
+      "끝",
+    ],
+  },
   { action: "off", forms: ["퇴근해", "퇴근요", "퇴근"] },
   { action: "return", forms: ["복귀해", "복귀요", "복귀"] },
 ];
@@ -152,6 +190,13 @@ export function interpretVoiceCommand(
   if (!action) return { ok: false, spoken: "다시 말해 주세요" };
   if (!action.remainder) {
     return { ok: false, spoken: "이름을 말하지 않았습니다. 다시 말해 주세요" };
+  }
+  const actionTail = compactText.slice(-action.consumed);
+  if (
+    Array.from(actionTail).length <= 2 &&
+    shortActionConflicts(transcript, actionTail, context)
+  ) {
+    return { ok: false, spoken: "동작이 이름이나 가게와 겹칩니다. 다시 말해 주세요" };
   }
 
   const spaced = removeTrailingCompact(normalize(transcript), compactText.slice(-action.consumed));
@@ -271,28 +316,56 @@ function decideGroup(
   }
 
   if (action === "progress") {
-    const missing = unique.filter((person) => !person.person.inChoice);
-    if (missing.length > 0) {
+    const chosen = unique.filter((person) => person.person.inChoice);
+    const waiting = unique.filter((person) => isWaiting(person.person));
+    if (chosen.length > 0 && chosen.length < unique.length) {
+      const others = unique.filter((person) => !person.person.inChoice);
       return {
         ok: false,
-        spoken: `${listWithTopic(missing.map((person) => person.speechName))} 초이스 상태가 아닙니다. 초이스 상태인 직원만 진행할 수 있습니다`,
+        spoken: `${listWithTopic(chosen.map((person) => person.speechName))} 초이스 상태이고 ${listWithTopic(others.map((person) => person.speechName))} 초이스 상태가 아닙니다. 같이 진행할 수 없습니다`,
       };
     }
-    const choiceStores = unique
-      .map((person) => person.person.choiceEstablishment?.trim() || "")
-      .filter(Boolean);
-    const distinct = Array.from(new Set(choiceStores));
-    if (distinct.length > 1) {
+    if (chosen.length === unique.length) {
+      const choiceStores = unique
+        .map((person) => person.person.choiceEstablishment?.trim() || "")
+        .filter(Boolean);
+      const distinct = Array.from(new Set(choiceStores));
+      if (distinct.length > 1) {
+        return {
+          ok: false,
+          spoken: "초이스 가게가 서로 다릅니다. 같은 가게인 사람만 진행할 수 있습니다",
+        };
+      }
+      const choiceStore = distinct[0] || "";
+      if (spokenStore && choiceStore && compact(spokenStore) !== compact(choiceStore)) {
+        return {
+          ok: false,
+          spoken: `${listWithTopic(names)} ${choiceStore} 초이스입니다. ${withDirection(spokenStore)} 진행하지 않습니다`,
+        };
+      }
+      const establishment = choiceStore || spokenStore;
+      if (!establishment) {
+        return { ok: false, spoken: "가게 이름을 말하지 않았습니다. 다시 말해 주세요" };
+      }
+      return accept("progress", unique, establishment, "진행", time);
+    }
+    if (waiting.length !== unique.length) {
+      const busy = unique.filter((person) => person.person.ongoingEstablishment?.trim());
+      if (busy.length === unique.length) {
+        return {
+          ok: false,
+          spoken: `${listWithTopic(busy.map((person) => person.speechName))} 이미 진행 중입니다`,
+        };
+      }
       return {
         ok: false,
-        spoken: "초이스 가게가 서로 다릅니다. 같은 가게인 사람만 진행할 수 있습니다",
+        spoken: `${names.join(", ")}의 상태가 달라 같이 진행할 수 없습니다`,
       };
     }
-    const establishment = spokenStore || distinct[0] || "";
-    if (!establishment) {
-      return { ok: false, spoken: "가게 이름을 말하지 않았습니다. 다시 말해 주세요" };
+    if (!spokenStore) {
+      return { ok: false, spoken: "가게 이름을 말해 주세요" };
     }
-    return accept("progress", unique, establishment, "진행", time);
+    return accept("progress-direct", unique, spokenStore, "진행", time);
   }
 
   if (action === "finish") {
@@ -583,6 +656,14 @@ function stripNameParticle(token: string): string {
   return value;
 }
 
+function isWaiting(person: VoiceRosterPerson): boolean {
+  return !person.inChoice && !person.ongoingEstablishment?.trim() && !person.off;
+}
+
+function withDirection(word: string): string {
+  return `${word}${hasBatchim(word) ? "으로" : "로"}`;
+}
+
 function listWithTopic(names: string[]): string {
   if (names.length === 0) return "";
   const last = names[names.length - 1];
@@ -647,6 +728,40 @@ function parseKoreanNumber(raw: string): number | null {
   return null;
 }
 
+function shortActionConflicts(
+  transcript: string,
+  tail: string,
+  context: VoiceContext,
+): boolean {
+  const keys = new Set<string>();
+  for (const person of context.staff) {
+    const name = compact(person.name);
+    if (name) keys.add(name);
+    for (const alias of person.aliases) {
+      const key = compact(alias);
+      if (key) keys.add(key);
+    }
+  }
+  for (const store of context.establishments) {
+    const key = compact(store);
+    if (key) keys.add(key);
+  }
+  if (keys.has(tail)) return true;
+  const tokens = normalize(transcript).split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  const last = compact(tokens[tokens.length - 1]);
+  if (keys.has(last)) return true;
+  if (last.endsWith(tail)) {
+    const stem = last.slice(0, last.length - tail.length);
+    if (stem && keys.has(stem + tail)) return true;
+  }
+  if (tokens.length >= 2) {
+    const previous = compact(tokens[tokens.length - 2]);
+    if (previous && keys.has(previous + tail)) return true;
+  }
+  return false;
+}
+
 function removeTrailingCompact(spaced: string, actionCompact: string): string {
   let end = spaced.length;
   let built = "";
@@ -693,6 +808,7 @@ function stripAction(compactText: string): {
     const tail = compactText.slice(-length);
     for (const group of ACTION_FORMS) {
       for (const form of group.forms) {
+        if (compact(form).length < 3) continue;
         if (Math.abs(compact(form).length - length) > 1) continue;
         const score = jamoSimilarity(tail, compact(form));
         if (!best || score > best.score + 0.001) {
