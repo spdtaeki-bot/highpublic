@@ -23,6 +23,7 @@ export type VoiceActionKind =
   | "choice"
   | "cancel-choice"
   | "progress"
+  | "progress-direct"
   | "bounce-choice"
   | "bounce-ongoing"
   | "bounce-new"
@@ -315,28 +316,56 @@ function decideGroup(
   }
 
   if (action === "progress") {
-    const missing = unique.filter((person) => !person.person.inChoice);
-    if (missing.length > 0) {
+    const chosen = unique.filter((person) => person.person.inChoice);
+    const waiting = unique.filter((person) => isWaiting(person.person));
+    if (chosen.length > 0 && chosen.length < unique.length) {
+      const others = unique.filter((person) => !person.person.inChoice);
       return {
         ok: false,
-        spoken: `${listWithTopic(missing.map((person) => person.speechName))} 초이스 상태가 아닙니다. 초이스 상태인 직원만 진행할 수 있습니다`,
+        spoken: `${listWithTopic(chosen.map((person) => person.speechName))} 초이스 상태이고 ${listWithTopic(others.map((person) => person.speechName))} 초이스 상태가 아닙니다. 같이 진행할 수 없습니다`,
       };
     }
-    const choiceStores = unique
-      .map((person) => person.person.choiceEstablishment?.trim() || "")
-      .filter(Boolean);
-    const distinct = Array.from(new Set(choiceStores));
-    if (distinct.length > 1) {
+    if (chosen.length === unique.length) {
+      const choiceStores = unique
+        .map((person) => person.person.choiceEstablishment?.trim() || "")
+        .filter(Boolean);
+      const distinct = Array.from(new Set(choiceStores));
+      if (distinct.length > 1) {
+        return {
+          ok: false,
+          spoken: "초이스 가게가 서로 다릅니다. 같은 가게인 사람만 진행할 수 있습니다",
+        };
+      }
+      const choiceStore = distinct[0] || "";
+      if (spokenStore && choiceStore && compact(spokenStore) !== compact(choiceStore)) {
+        return {
+          ok: false,
+          spoken: `${listWithTopic(names)} ${choiceStore} 초이스입니다. ${withDirection(spokenStore)} 진행하지 않습니다`,
+        };
+      }
+      const establishment = choiceStore || spokenStore;
+      if (!establishment) {
+        return { ok: false, spoken: "가게 이름을 말하지 않았습니다. 다시 말해 주세요" };
+      }
+      return accept("progress", unique, establishment, "진행", time);
+    }
+    if (waiting.length !== unique.length) {
+      const busy = unique.filter((person) => person.person.ongoingEstablishment?.trim());
+      if (busy.length === unique.length) {
+        return {
+          ok: false,
+          spoken: `${listWithTopic(busy.map((person) => person.speechName))} 이미 진행 중입니다`,
+        };
+      }
       return {
         ok: false,
-        spoken: "초이스 가게가 서로 다릅니다. 같은 가게인 사람만 진행할 수 있습니다",
+        spoken: `${names.join(", ")}의 상태가 달라 같이 진행할 수 없습니다`,
       };
     }
-    const establishment = spokenStore || distinct[0] || "";
-    if (!establishment) {
-      return { ok: false, spoken: "가게 이름을 말하지 않았습니다. 다시 말해 주세요" };
+    if (!spokenStore) {
+      return { ok: false, spoken: "가게 이름을 말해 주세요" };
     }
-    return accept("progress", unique, establishment, "진행", time);
+    return accept("progress-direct", unique, spokenStore, "진행", time);
   }
 
   if (action === "finish") {
@@ -625,6 +654,14 @@ function stripNameParticle(token: string): string {
     }
   }
   return value;
+}
+
+function isWaiting(person: VoiceRosterPerson): boolean {
+  return !person.inChoice && !person.ongoingEstablishment?.trim() && !person.off;
+}
+
+function withDirection(word: string): string {
+  return `${word}${hasBatchim(word) ? "으로" : "로"}`;
 }
 
 function listWithTopic(names: string[]): string {
