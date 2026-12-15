@@ -1,6 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Mic } from "lucide-react";
-import { isSpeechRecognitionSupported, speakKorean } from "../lib/voiceCommand";
+import {
+  isSpeechRecognitionSupported,
+  speakKorean,
+  VOICE_CAPTION_RESULT_MS,
+  VOICE_CAPTION_WAITING_MS,
+} from "../lib/voiceCommand";
 
 interface SpeechResultEvent {
   results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }>;
@@ -44,6 +49,7 @@ export function VoiceMicButtonView({
   continuous,
   onPress,
   onToggleContinuous,
+  onDismissCaption,
 }: {
   listening: boolean;
   session: boolean;
@@ -53,28 +59,31 @@ export function VoiceMicButtonView({
   continuous: boolean;
   onPress: () => void;
   onToggleContinuous: () => void;
+  onDismissCaption: () => void;
 }) {
   const armed = listening || session;
+  const caption = heard || message;
   return (
-    <>
-      {(heard || message) && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed top-3 left-3 right-24 z-[80] rounded-3xl bg-stone-950/95 px-4 py-3 text-white shadow-2xl"
+    <div className="fixed right-3 bottom-[max(9.5rem,env(safe-area-inset-bottom))] z-[80] flex w-[min(18rem,calc(100vw-1.5rem))] flex-col items-end gap-2">
+      {caption && (
+        <button
+          type="button"
+          onClick={onDismissCaption}
+          aria-label="음성 안내 닫기"
+          className="w-full rounded-2xl bg-stone-950/95 px-3 py-2 text-left text-white shadow-xl"
         >
-          <p className="text-sm font-black text-stone-300">들음</p>
-          <p className="text-2xl font-black leading-tight">{heard || "…"}</p>
+          <p className="text-xs font-black text-stone-300">들음</p>
+          <p className="text-xl font-black leading-snug">{heard || "…"}</p>
           {alternatives.length > 1 && (
-            <p className="mt-1 text-sm font-bold text-stone-300">
+            <p className="mt-0.5 text-xs font-bold text-stone-300">
               다른 후보 {alternatives.slice(1).join(" / ")}
             </p>
           )}
-          <p className="mt-2 text-sm font-black text-stone-300">해석</p>
-          <p className="text-2xl font-black leading-tight">{message || "…"}</p>
-        </div>
+          <p className="mt-1 text-xs font-black text-stone-300">해석</p>
+          <p className="text-xl font-black leading-snug">{message || "…"}</p>
+        </button>
       )}
-      <div className="fixed right-3 bottom-[max(9.5rem,env(safe-area-inset-bottom))] z-[80] flex flex-col items-end gap-2">
+      <div className="flex flex-col items-end gap-2">
         <button
           type="button"
           onClick={onToggleContinuous}
@@ -110,16 +119,18 @@ export function VoiceMicButtonView({
           </span>
         </button>
       </div>
-    </>
+    </div>
   );
 }
 
 export function VoiceCommandButton({
   onCommand,
+  onPendingExpired,
 }: {
   onCommand: (
     transcripts: string[],
   ) => Promise<string | { message: string; listenAgain?: boolean }>;
+  onPendingExpired?: () => void;
 }) {
   const [listening, setListening] = useState(false);
   const [session, setSession] = useState(false);
@@ -133,12 +144,20 @@ export function VoiceCommandButton({
   const continuousRef = useRef(true);
   const sessionRef = useRef(false);
   const stopRef = useRef(false);
+  const listeningRef = useRef(false);
+  const stickyRef = useRef(false);
+  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const waitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onPendingExpiredRef = useRef(onPendingExpired);
   onCommandRef.current = onCommand;
+  onPendingExpiredRef.current = onPendingExpired;
 
   useEffect(() => {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+      if (waitTimerRef.current) clearTimeout(waitTimerRef.current);
       recognitionRef.current?.abort();
       recognitionRef.current = null;
     };
@@ -146,9 +165,53 @@ export function VoiceCommandButton({
 
   if (!isSpeechRecognitionSupported()) return null;
 
-  const showMessage = (text: string) => {
+  const clearHideTimer = () => {
+    if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+    hideTimerRef.current = null;
+  };
+
+  const clearWaitTimer = () => {
+    if (waitTimerRef.current) clearTimeout(waitTimerRef.current);
+    waitTimerRef.current = null;
+  };
+
+  const hideCaption = () => {
+    setHeard("");
+    setMessage("");
+    setAlternatives([]);
+  };
+
+  const showMessage = (text: string, waiting = false) => {
     if (!aliveRef.current) return;
     setMessage(text);
+    clearHideTimer();
+    if (waiting) {
+      stickyRef.current = true;
+      clearWaitTimer();
+      const expireWaiting = () => {
+        if (listeningRef.current) {
+          waitTimerRef.current = setTimeout(expireWaiting, VOICE_CAPTION_RESULT_MS);
+          return;
+        }
+        stickyRef.current = false;
+        if (!aliveRef.current) return;
+        hideCaption();
+        onPendingExpiredRef.current?.();
+      };
+      waitTimerRef.current = setTimeout(expireWaiting, VOICE_CAPTION_WAITING_MS);
+      return;
+    }
+    stickyRef.current = false;
+    clearWaitTimer();
+    hideTimerRef.current = setTimeout(() => {
+      if (!aliveRef.current) return;
+      hideCaption();
+    }, VOICE_CAPTION_RESULT_MS);
+  };
+
+  const dismissCaption = () => {
+    clearHideTimer();
+    hideCaption();
   };
 
   const start = () => {
@@ -166,6 +229,7 @@ export function VoiceCommandButton({
 
     recognition.onstart = () => {
       if (!aliveRef.current) return;
+      listeningRef.current = true;
       setListening(true);
       setHeard("듣는 중");
     };
@@ -200,22 +264,28 @@ export function VoiceCommandButton({
         finalAlternatives = combined;
         latestText = combined[0] || interim.trim();
       }
-      if (latestText && aliveRef.current) setHeard(latestText);
+      if (latestText && aliveRef.current) {
+        if (!stickyRef.current) clearHideTimer();
+        setHeard(latestText);
+      }
     };
     recognition.onerror = (event) => {
       if (!aliveRef.current || event.error === "aborted") return;
       if (event.error === "no-speech" && continuousRef.current && sessionRef.current) return;
       sawError = true;
+      const wasWaiting = stickyRef.current;
       const text =
         event.error === "not-allowed" || event.error === "service-not-allowed"
           ? "마이크 권한이 필요합니다"
           : "다시 말해 주세요";
       speakKorean(text);
       showMessage(text);
+      if (wasWaiting) onPendingExpiredRef.current?.();
     };
     recognition.onend = () => {
       if (recognitionRef.current === recognition) recognitionRef.current = null;
       if (!aliveRef.current) return;
+      listeningRef.current = false;
       setListening(false);
       if (stopRef.current) {
         stopRef.current = false;
@@ -236,9 +306,11 @@ export function VoiceCommandButton({
           }, 250);
           return;
         }
+        const wasWaiting = stickyRef.current;
         const text = "다시 말해 주세요";
         speakKorean(text);
         showMessage(text);
+        if (wasWaiting) onPendingExpiredRef.current?.();
         return;
       }
       setHeard(transcripts[0]);
@@ -248,7 +320,7 @@ export function VoiceCommandButton({
         .then((result) => {
           const text = typeof result === "string" ? result : result.message;
           const listenAgain = typeof result === "object" && !!result.listenAgain;
-          if (text) showMessage(text);
+          if (text) showMessage(text, listenAgain);
           const keepGoing = listenAgain || (continuousRef.current && sessionRef.current);
           if (keepGoing && aliveRef.current && !stopRef.current) start();
           else {
@@ -315,6 +387,7 @@ export function VoiceCommandButton({
       continuous={continuous}
       onPress={onPress}
       onToggleContinuous={onToggleContinuous}
+      onDismissCaption={dismissCaption}
     />
   );
 }

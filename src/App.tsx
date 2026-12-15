@@ -5221,7 +5221,12 @@ export default function App() {
                 onFocusStaff={handleFocusStaffCard}
               />
 
-              <VoiceCommandButton onCommand={handleVoiceTranscript} />
+              <VoiceCommandButton
+                onCommand={handleVoiceTranscript}
+                onPendingExpired={() => {
+                  voicePendingRef.current = null;
+                }}
+              />
 
               {capturingGroupText && (
                 <div className="fixed inset-0 z-[10000] bg-stone-900/70 backdrop-blur-xs flex flex-col items-center justify-center p-4">
