@@ -1759,6 +1759,15 @@ export default function App() {
   };
 
   const executeVoiceDecision = async (decision: Extract<VoiceDecision, { ok: true }>) => {
+    if (
+      (decision.action === "choice" ||
+        decision.action === "progress-direct" ||
+        decision.action === "bounce-new" ||
+        decision.action === "bounce-split") &&
+      !decision.establishmentName.trim()
+    ) {
+      return replyVoice("가게 이름을 말해 주세요");
+    }
     const now = decision.time || format(new Date(), "HH:mm");
     const names = decision.staffNames;
     if (names.some((name) => choiceWriteLockRef.current.has(name))) {

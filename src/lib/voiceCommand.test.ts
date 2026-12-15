@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { formatStaffNameComponents } from "./utils.ts";
+import { pronunciationDistance } from "./voicePronounce.ts";
 import {
   applyNameClarification,
   classifyVoiceReply,
@@ -697,5 +698,80 @@ test("진행, 초이스, 퇴근, 복귀의 흔한 오인식도 같은 동작으�
     assert.equal(finish.action, "finish");
     assert.equal(finish.confident, false);
     assert.equal(finish.spoken, "서율, 종료 완료");
+  }
+});
+
+test("진희와 지니와 진이는 같은 발음이고 초이스로 맞춘다", () => {
+  assert.equal(pronunciationDistance("진희", "지니"), 0);
+  assert.equal(pronunciationDistance("진희", "진이"), 0);
+  assert.equal(pronunciationDistance("지니", "진이"), 0);
+
+  const roster = context([person("지니")]);
+  for (const phrase of ["진희 룸세븐 초이스", "지니 룸세븐 초이스", "진이 룸세븐 초이스"]) {
+    const decision = interpretVoiceCommand(phrase, roster);
+    assert.equal(decision.ok, true, phrase);
+    if (!decision.ok) return;
+    assert.equal(decision.staffName, "지니");
+    assert.equal(decision.speechName, "지니");
+    assert.equal(decision.action, "choice");
+    assert.equal(decision.establishmentName, "룸세븐");
+    assert.equal(decision.confident, true);
+    assert.equal(decision.spoken, "지니, 룸세븐, 초이스 완료");
+  }
+});
+
+test("붙여 부른 이름과 잘못 끊긴 띄어쓰기를 오늘 명단으로 나눈다", () => {
+  const roster = context([person("서율"), person("윤서"), person("김씨")], ["리치", "룸세븐"]);
+  const glued = interpretVoiceCommand("서율윤서리치초이스", roster);
+  assert.equal(glued.ok, true);
+  if (glued.ok) {
+    assert.deepEqual(glued.staffNames, ["서율", "윤서"]);
+    assert.equal(glued.establishmentName, "리치");
+    assert.equal(glued.action, "choice");
+    assert.equal(glued.confident, true);
+    assert.equal(glued.spoken, "서율, 윤서, 리치, 초이스 완료");
+  }
+
+  const three = interpretVoiceCommand("서율윤서김씨리치초이스", roster);
+  assert.equal(three.ok, true);
+  if (three.ok) {
+    assert.deepEqual(three.staffNames, ["서율", "윤서", "김씨"]);
+    assert.equal(three.establishmentName, "리치");
+    assert.equal(three.confident, true);
+  }
+
+  const broken = interpretVoiceCommand("서 율윤서 리치 초이스", roster);
+  assert.equal(broken.ok, true);
+  if (broken.ok) {
+    assert.deepEqual(broken.staffNames, ["서율", "윤서"]);
+    assert.equal(broken.establishmentName, "리치");
+    assert.equal(broken.confident, true);
+  }
+});
+
+test("지니서율팅은 두 명의 튕김으로 확인하고, 동작이 없으면 초이스로 묻는다", () => {
+  const chosen = context([
+    person("지니", { inChoice: true, choiceEstablishment: "리치" }),
+    person("서율", { inChoice: true, choiceEstablishment: "리치" }),
+  ]);
+  const bounce = interpretVoiceCommand("지니서율팅", chosen);
+  assert.equal(bounce.ok, true);
+  if (bounce.ok) {
+    assert.equal(bounce.action, "bounce-choice");
+    assert.deepEqual(bounce.staffNames, ["지니", "서율"]);
+    assert.equal(bounce.establishmentName, "리치");
+    assert.equal(bounce.confident, false);
+    assert.equal(bounce.question, "지니, 서율, 리치, 튕김 맞습니까?");
+  }
+
+  const roster = context([person("지니"), person("서율")], ["룸세븐"]);
+  const missingAction = interpretVoiceCommand("지니서율룸세븐", roster);
+  assert.equal(missingAction.ok, true);
+  if (missingAction.ok) {
+    assert.equal(missingAction.action, "choice");
+    assert.deepEqual(missingAction.staffNames, ["지니", "서율"]);
+    assert.equal(missingAction.establishmentName, "룸세븐");
+    assert.equal(missingAction.confident, false);
+    assert.equal(missingAction.question, "지니, 서율, 룸세븐, 초이스 맞습니까?");
   }
 });
