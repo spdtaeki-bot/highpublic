@@ -225,6 +225,7 @@ export function VoiceCommandButton({
     recognition.maxAlternatives = 5;
     let finalAlternatives: string[] = [];
     let latestText = "";
+    let lastInterim = "";
     let sawError = false;
 
     recognition.onstart = () => {
@@ -249,6 +250,7 @@ export function VoiceCommandButton({
         }
         if (row.length > 0) finals.push(row);
       }
+      if (interim.trim()) lastInterim = interim.trim();
       if (finals.length === 0) {
         latestText = interim.trim();
       } else {
@@ -298,7 +300,14 @@ export function VoiceCommandButton({
         setSession(false);
         return;
       }
-      const transcripts = finalAlternatives.length > 0 ? finalAlternatives : latestText ? [latestText] : [];
+      const transcripts: string[] = [];
+      const pushTranscript = (value: string) => {
+        const text = value.trim();
+        if (text && !transcripts.includes(text)) transcripts.push(text);
+      };
+      for (const alternative of finalAlternatives) pushTranscript(alternative);
+      pushTranscript(latestText);
+      if (stickyRef.current) pushTranscript(lastInterim);
       if (transcripts.length === 0) {
         if (continuousRef.current && sessionRef.current) {
           window.setTimeout(() => {
@@ -322,8 +331,11 @@ export function VoiceCommandButton({
           const listenAgain = typeof result === "object" && !!result.listenAgain;
           if (text) showMessage(text, listenAgain);
           const keepGoing = listenAgain || (continuousRef.current && sessionRef.current);
-          if (keepGoing && aliveRef.current && !stopRef.current) start();
-          else {
+          if (keepGoing && aliveRef.current && !stopRef.current) {
+            window.setTimeout(() => {
+              if (aliveRef.current && !stopRef.current) start();
+            }, listenAgain ? 250 : 0);
+          } else {
             sessionRef.current = false;
             setSession(false);
           }

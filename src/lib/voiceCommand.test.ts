@@ -5,6 +5,7 @@ import { pronunciationDistance } from "./voicePronounce.ts";
 import {
   applyNameClarification,
   classifyVoiceReply,
+  classifyVoiceReplies,
   collectVoiceAliases,
   interpretVoiceCommand,
   interpretVoiceHearings,
@@ -627,6 +628,43 @@ test("확인 질문에는 응이면 그대로 두고, 이름만 고르면 나머
   assert.equal(classifyVoiceReply("아니야"), "no");
   assert.equal(classifyVoiceReply("취소"), "no");
   assert.equal(classifyVoiceReply("은제 튕김"), "other");
+
+  for (const phrase of [
+    "어, 맞아",
+    "어 맞아",
+    "어맞아",
+    "응 맞아",
+    "네 맞아요",
+    "맞아요",
+    "맞습니다",
+    "그래",
+    "그래 맞아",
+    "오케이",
+    "오케",
+    "ok",
+    "예",
+    "언",
+    "엉",
+    "답다",
+    "해",
+    "저장",
+    "진행해",
+    "어매아",
+    "어 매아",
+    "어말아",
+    "오맞아",
+    "매아",
+    "맞다",
+  ]) {
+    assert.equal(classifyVoiceReply(phrase), "yes", phrase);
+  }
+  for (const phrase of ["아니", "아니야", "틀려", "취소", "노", "싫어", "아뇨"]) {
+    assert.equal(classifyVoiceReply(phrase), "no", phrase);
+  }
+  assert.equal(classifyVoiceReply("아니 맞아"), "ambiguous");
+  assert.equal(classifyVoiceReply("아연 어우동 팅"), "other");
+  assert.equal(classifyVoiceReplies(["어,", "어 맞아"]), "yes");
+  assert.equal(classifyVoiceReplies(["아니", "맞아"]), "ambiguous");
 
   const recovered = interpretVoiceHearings(["은제 팀", "은제 튕김"], day);
   assert.equal(recovered.ok, true);
