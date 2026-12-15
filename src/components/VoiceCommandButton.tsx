@@ -64,13 +64,13 @@ export function VoiceMicButtonView({
   const armed = listening || session;
   const caption = heard || message;
   return (
-    <div className="fixed right-3 bottom-[max(9.5rem,env(safe-area-inset-bottom))] z-[80] flex w-[min(18rem,calc(100vw-1.5rem))] flex-col items-end gap-2">
+    <>
       {caption && (
         <button
           type="button"
           onClick={onDismissCaption}
           aria-label="음성 안내 닫기"
-          className="w-full rounded-2xl bg-stone-950/95 px-3 py-2 text-left text-white shadow-xl"
+          className="fixed top-[4.5rem] left-3 z-[80] w-[min(18rem,calc(100vw-1.5rem))] rounded-2xl bg-stone-950/95 px-3 py-2 text-left text-white shadow-xl sm:top-20"
         >
           <p className="text-xs font-black text-stone-300">들음</p>
           <p className="text-xl font-black leading-snug">{heard || "…"}</p>
@@ -83,7 +83,7 @@ export function VoiceMicButtonView({
           <p className="text-xl font-black leading-snug">{message || "…"}</p>
         </button>
       )}
-      <div className="flex flex-col items-end gap-2">
+      <div className="fixed right-3 bottom-[max(4.75rem,calc(env(safe-area-inset-bottom)+0.5rem))] z-[80] flex flex-col items-end gap-2">
         <button
           type="button"
           onClick={onToggleContinuous}
@@ -119,7 +119,7 @@ export function VoiceMicButtonView({
           </span>
         </button>
       </div>
-    </div>
+    </>
   );
 }
 
