@@ -14,6 +14,7 @@ interface BrowserSpeechRecognition {
   lang: string;
   continuous: boolean;
   interimResults: boolean;
+  maxAlternatives: number;
   onstart: (() => void) | null;
   onresult: ((event: SpeechResultEvent) => void) | null;
   onerror: ((event: SpeechErrorEvent) => void) | null;
@@ -83,7 +84,9 @@ export function VoiceMicButtonView({
 export function VoiceCommandButton({
   onCommand,
 }: {
-  onCommand: (transcript: string) => Promise<string>;
+  onCommand: (
+    transcripts: string[],
+  ) => Promise<string | { message: string; listenAgain?: boolean }>;
 }) {
   const [listening, setListening] = useState(false);
   const [message, setMessage] = useState("");
@@ -105,13 +108,13 @@ export function VoiceCommandButton({
 
   if (!isSpeechRecognitionSupported()) return null;
 
-  const showMessage = (text: string) => {
+  const showMessage = (text: string, hold = false) => {
     if (!aliveRef.current) return;
     setMessage(text);
     if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
     hideTimerRef.current = setTimeout(() => {
       if (aliveRef.current) setMessage("");
-    }, 4500);
+    }, hold ? 20000 : 4500);
   };
 
   const start = () => {
@@ -122,7 +125,8 @@ export function VoiceCommandButton({
     recognition.lang = "ko-KR";
     recognition.continuous = false;
     recognition.interimResults = true;
-    let finalText = "";
+    recognition.maxAlternatives = 5;
+    let finalAlternatives: string[] = [];
     let latestText = "";
     let sawError = false;
 
@@ -132,15 +136,36 @@ export function VoiceCommandButton({
       setMessage("듣는 중");
     };
     recognition.onresult = (event) => {
-      let finalChunk = "";
+      const finals: string[][] = [];
       let interim = "";
       for (let i = 0; i < event.results.length; i++) {
-        const piece = event.results[i][0]?.transcript || "";
-        if (event.results[i].isFinal) finalChunk += piece;
-        else interim += piece;
+        const result = event.results[i];
+        if (!result.isFinal) {
+          interim += result[0]?.transcript || "";
+          continue;
+        }
+        const row: string[] = [];
+        for (let j = 0; j < result.length; j++) {
+          const text = result[j]?.transcript?.trim();
+          if (text) row.push(text);
+        }
+        if (row.length > 0) finals.push(row);
       }
-      finalText = finalChunk.trim();
-      latestText = `${finalChunk} ${interim}`.trim();
+      if (finals.length === 0) {
+        latestText = interim.trim();
+      } else {
+        const width = Math.max(...finals.map((row) => row.length));
+        const combined: string[] = [];
+        for (let j = 0; j < width; j++) {
+          const sentence = finals
+            .map((row) => row[j] || row[0])
+            .join(" ")
+            .trim();
+          if (sentence && !combined.includes(sentence)) combined.push(sentence);
+        }
+        finalAlternatives = combined;
+        latestText = combined[0] || interim.trim();
+      }
       if (latestText && aliveRef.current) setMessage(latestText);
     };
     recognition.onerror = (event) => {
@@ -158,17 +183,20 @@ export function VoiceCommandButton({
       if (!aliveRef.current) return;
       setListening(false);
       if (sawError) return;
-      const transcript = (finalText || latestText).trim();
-      if (!transcript) {
+      const transcripts = finalAlternatives.length > 0 ? finalAlternatives : latestText ? [latestText] : [];
+      if (transcripts.length === 0) {
         const text = "다시 말해 주세요";
         speakKorean(text);
         showMessage(text);
         return;
       }
       void onCommandRef
-        .current(transcript)
-        .then((text) => {
-          if (text) showMessage(text);
+        .current(transcripts)
+        .then((result) => {
+          const text = typeof result === "string" ? result : result.message;
+          const listenAgain = typeof result === "object" && !!result.listenAgain;
+          if (text) showMessage(text, listenAgain);
+          if (listenAgain && aliveRef.current) start();
         })
         .catch(() => {
           const text = "저장 실패";

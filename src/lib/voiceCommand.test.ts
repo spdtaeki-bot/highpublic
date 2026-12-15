@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { formatStaffNameComponents } from "./utils.ts";
 import {
+  applyNameClarification,
+  classifyVoiceReply,
   collectVoiceAliases,
   interpretVoiceCommand,
+  interpretVoiceHearings,
   type VoiceContext,
   type VoiceRosterPerson,
 } from "./voiceCommand.ts";
@@ -126,13 +129,15 @@ test("없는 이름은 저장하지 않고 다시 말하도록 알린다", () =>
   assert.match(decision.spoken, /다시 말해 주세요/);
 });
 
-test("짧은 이름이 두 사람이면 저장하지 않는다", () => {
+test("짧은 이름이 두 사람이면 누구인지 묻고 저장하지 않는다", () => {
   const roster = context([person("하퍼 민주"), person("커피 민주"), person("희지")]);
   const ambiguous = interpretVoiceCommand("민주 룸세븐 초이스", roster);
   assert.equal(ambiguous.ok, false);
   if (!ambiguous.ok) {
-    assert.match(ambiguous.spoken, /여러 명/);
-    assert.match(ambiguous.spoken, /다시 말해 주세요/);
+    assert.match(ambiguous.spoken, /하퍼 민주/);
+    assert.match(ambiguous.spoken, /커피 민주/);
+    assert.match(ambiguous.spoken, /누구입니까/);
+    assert.equal(ambiguous.clarify?.spokenStore, "룸세븐");
   }
 
   const full = interpretVoiceCommand("하퍼 민주 룸세븐 초이스", roster);
@@ -557,4 +562,140 @@ test("퇴근과 복귀는 모두 그 상태일 때만 한다", () => {
   const stillWorking = interpretVoiceCommand("서율 복귀", crew);
   assert.equal(stillWorking.ok, false);
   if (!stillWorking.ok) assert.match(stillWorking.spoken, /퇴근/);
+});
+
+test("팀으로 들려도 튕김으로 읽고, 정확히 말하면 바로 저장한다", () => {
+  const fuzzy = interpretVoiceCommand("은제 팀", day);
+  assert.equal(fuzzy.ok, true);
+  if (!fuzzy.ok) return;
+  assert.equal(fuzzy.action, "bounce-choice");
+  assert.equal(fuzzy.staffName, "은제");
+  assert.equal(fuzzy.spoken, "은제, 리치, 튕김 완료");
+  assert.equal(fuzzy.confident, false);
+  assert.equal(fuzzy.question, "은제, 리치, 튕김 맞습니까?");
+
+  const exact = interpretVoiceCommand("은제 튕김", day);
+  assert.equal(exact.ok, true);
+  if (exact.ok) assert.equal(exact.confident, true);
+
+  const clash = interpretVoiceCommand("은제 팀", context([...day.staff, person("팀")]));
+  assert.equal(clash.ok, false);
+  if (!clash.ok) assert.match(clash.spoken, /겹칩니다/);
+});
+
+test("끈으로 들려도 종료로 읽고 확인을 묻는다", () => {
+  const ongoing = context([person("서율", { ongoingEstablishment: "리치" })]);
+  const decision = interpretVoiceCommand("서율 끈", ongoing);
+  assert.equal(decision.ok, true);
+  if (!decision.ok) return;
+  assert.equal(decision.action, "finish");
+  assert.equal(decision.spoken, "서율, 종료 완료");
+  assert.equal(decision.confident, false);
+  assert.equal(decision.question, "서율, 종료 맞습니까?");
+
+  const exact = interpretVoiceCommand("서율 종료", ongoing);
+  assert.equal(exact.ok, true);
+  if (exact.ok) assert.equal(exact.confident, true);
+});
+
+test("이름 한 글자가 틀리면 가까운 한 사람으로 확인하고, 둘이 비슷하면 누구인지 묻는다", () => {
+  const one = interpretVoiceCommand("서울 룸세븐 초이스", context([person("서율")]));
+  assert.equal(one.ok, true);
+  if (!one.ok) return;
+  assert.equal(one.staffName, "서율");
+  assert.equal(one.confident, false);
+  assert.equal(one.question, "서율, 룸세븐, 초이스 맞습니까?");
+
+  const two = interpretVoiceCommand("서유 룸세븐 초이스", context([person("서율"), person("서윤")]));
+  assert.equal(two.ok, false);
+  if (two.ok) return;
+  assert.equal(two.spoken, "서율과 서윤 중 누구입니까?");
+  assert.equal(two.clarify?.options.length, 2);
+});
+
+test("확인 질문에는 응이면 그대로 두고, 이름만 고르면 나머지 명령을 저장한다", () => {
+  assert.equal(classifyVoiceReply("응"), "yes");
+  assert.equal(classifyVoiceReply("네"), "yes");
+  assert.equal(classifyVoiceReply("어"), "yes");
+  assert.equal(classifyVoiceReply("맞아"), "yes");
+  assert.equal(classifyVoiceReply("ㅇㅇ"), "yes");
+  assert.equal(classifyVoiceReply("오케이"), "yes");
+  assert.equal(classifyVoiceReply("아니"), "no");
+  assert.equal(classifyVoiceReply("아니야"), "no");
+  assert.equal(classifyVoiceReply("취소"), "no");
+  assert.equal(classifyVoiceReply("은제 튕김"), "other");
+
+  const recovered = interpretVoiceHearings(["은제 팀", "은제 튕김"], day);
+  assert.equal(recovered.ok, true);
+  if (recovered.ok) {
+    assert.equal(recovered.confident, true);
+    assert.equal(recovered.action, "bounce-choice");
+    assert.equal(recovered.spoken, "은제, 리치, 튕김 완료");
+  }
+
+  const stillFuzzy = interpretVoiceHearings(["은제 팀", "은제 팁"], day);
+  assert.equal(stillFuzzy.ok, true);
+  if (stillFuzzy.ok) {
+    assert.equal(stillFuzzy.confident, false);
+    assert.equal(stillFuzzy.question, "은제, 리치, 튕김 맞습니까?");
+  }
+
+  const roster = context([person("서율"), person("서윤")]);
+  const asked = interpretVoiceCommand("서유 룸세븐 초이스", roster);
+  assert.equal(asked.ok, false);
+  if (asked.ok || !asked.clarify) return;
+  const picked = applyNameClarification("서윤", asked.clarify, roster);
+  assert.equal(picked?.ok, true);
+  if (picked?.ok) {
+    assert.equal(picked.staffName, "서윤");
+    assert.equal(picked.action, "choice");
+    assert.equal(picked.establishmentName, "룸세븐");
+    assert.equal(picked.confident, true);
+    assert.equal(picked.spoken, "서윤, 룸세븐, 초이스 완료");
+  }
+  assert.equal(applyNameClarification("아니", asked.clarify, roster), null);
+  assert.equal(applyNameClarification("취소", asked.clarify, roster), null);
+});
+
+test("진행, 초이스, 퇴근, 복귀의 흔한 오인식도 같은 동작으로 읽는다", () => {
+  const waiting = context([person("서율")]);
+  const progress = interpretVoiceCommand("서율 룸세븐 징행", waiting);
+  assert.equal(progress.ok, true);
+  if (progress.ok) {
+    assert.equal(progress.action, "progress-direct");
+    assert.equal(progress.confident, false);
+    assert.equal(progress.question, "서율, 룸세븐, 진행 맞습니까?");
+  }
+
+  const choice = interpretVoiceCommand("서율 룸세븐 초이즈", waiting);
+  assert.equal(choice.ok, true);
+  if (choice.ok) {
+    assert.equal(choice.action, "choice");
+    assert.equal(choice.confident, false);
+  }
+
+  const off = interpretVoiceCommand("서율 퇴끈", waiting);
+  assert.equal(off.ok, true);
+  if (off.ok) {
+    assert.equal(off.action, "off");
+    assert.equal(off.confident, false);
+    assert.equal(off.question, "서율, 퇴근 맞습니까?");
+  }
+
+  const away = context([person("서율", { off: true })]);
+  const back = interpretVoiceCommand("서율 복구이", away);
+  assert.equal(back.ok, true);
+  if (back.ok) {
+    assert.equal(back.action, "return");
+    assert.equal(back.confident, false);
+  }
+
+  const ongoing = context([person("서율", { ongoingEstablishment: "리치" })]);
+  const finish = interpretVoiceCommand("서율 종로", ongoing);
+  assert.equal(finish.ok, true);
+  if (finish.ok) {
+    assert.equal(finish.action, "finish");
+    assert.equal(finish.confident, false);
+    assert.equal(finish.spoken, "서율, 종료 완료");
+  }
 });

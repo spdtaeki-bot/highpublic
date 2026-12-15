@@ -19,6 +19,8 @@ export interface VoiceContext {
   establishments: string[];
 }
 
+type SpokenAction = "choice" | "cancel-choice" | "progress" | "bounce" | "finish" | "off" | "return";
+
 export type VoiceActionKind =
   | "choice"
   | "cancel-choice"
@@ -32,8 +34,18 @@ export type VoiceActionKind =
   | "off"
   | "return";
 
+export interface NameClarification {
+  question: string;
+  options: { name: string; speechName: string }[];
+  action: SpokenAction;
+  spokenStore: string;
+  time?: string;
+  before: { name: string; speechName: string }[];
+  afterTokens: string[];
+}
+
 export type VoiceDecision =
-  | { ok: false; spoken: string }
+  | { ok: false; spoken: string; clarify?: NameClarification }
   | {
       ok: true;
       action: VoiceActionKind;
@@ -48,6 +60,9 @@ export type VoiceDecision =
       ongoingNames?: string[];
       waitingNames?: string[];
       spoken: string;
+      /** 이름·가게·동작이 모두 정확히 맞으면 바로 저장한다. */
+      confident: boolean;
+      question: string;
     };
 
 const CHO = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
@@ -86,18 +101,47 @@ const JONG = [
 const MATCH_THRESHOLD = 0.75;
 const AMBIGUOUS_GAP = 0.1;
 
-type SpokenAction = "choice" | "cancel-choice" | "progress" | "bounce" | "finish" | "off" | "return";
+const CANONICAL_ACTION_TAILS = new Set([
+  "튕김",
+  "종료",
+  "진행끝",
+  "진행종료",
+  "진행",
+  "진행해",
+  "진행요",
+  "진행해요",
+  "초이스",
+  "초이스요",
+  "초이스취소",
+  "초이스를취소",
+  "초이스취소요",
+  "초이스취소해",
+  "퇴근",
+  "퇴근해",
+  "퇴근요",
+  "복귀",
+  "복귀해",
+  "복귀요",
+]);
 
 const ACTION_FORMS: { action: SpokenAction; forms: string[] }[] = [
   {
     action: "cancel-choice",
-    forms: ["초이스를취소", "초이스취소해", "초이스취소요", "초이스취소"],
+    forms: [
+      "초이스를취소",
+      "초이스취소해",
+      "초이스취소요",
+      "초이스취서",
+      "초이스췌소",
+      "쵸이스취소",
+      "초이스취소",
+    ],
   },
   {
     action: "choice",
-    forms: ["초이스요", "쵸이스요", "초이쓰", "초이즈", "쵸이스", "초이스"],
+    forms: ["초이스요", "쵸이스요", "초이쓰", "초이즈", "추이스", "쵸이스", "초이스", "초이"],
   },
-  { action: "progress", forms: ["진행해요", "진행해", "진행요", "진행"] },
+  { action: "progress", forms: ["진행해요", "진행해", "진행요", "징행", "진형", "진헹", "진행"] },
   {
     action: "bounce",
     forms: [
@@ -114,11 +158,17 @@ const ACTION_FORMS: { action: SpokenAction; forms: string[] }[] = [
       "튕김",
       "팅김",
       "티니",
+      "팀김",
       "튕이",
       "팅이",
+      "팀이",
       "띵",
       "튕",
       "팅",
+      "팀",
+      "팁",
+      "핑",
+      "퉁",
       "딩",
       "틴",
     ],
@@ -137,11 +187,14 @@ const ACTION_FORMS: { action: SpokenAction; forms: string[] }[] = [
       "끝났",
       "끝남",
       "종료",
+      "종로",
+      "끗",
+      "끈",
       "끝",
     ],
   },
-  { action: "off", forms: ["퇴근해", "퇴근요", "퇴근"] },
-  { action: "return", forms: ["복귀해", "복귀요", "복귀"] },
+  { action: "off", forms: ["퇴근해", "퇴근요", "퇴큰", "퇴끈", "퇴근"] },
+  { action: "return", forms: ["복귀해", "복귀요", "복구이", "복귀"] },
 ];
 
 export function collectVoiceAliases(
@@ -159,12 +212,25 @@ export function collectVoiceAliases(
   return Array.from(aliases);
 }
 
-export function speakKorean(text: string) {
-  if (typeof window === "undefined" || !window.speechSynthesis || !text.trim()) return;
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = "ko-KR";
-  window.speechSynthesis.cancel();
-  window.speechSynthesis.speak(utterance);
+export function speakKorean(text: string): Promise<void> {
+  if (typeof window === "undefined" || !window.speechSynthesis || !text.trim()) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = "ko-KR";
+    utterance.onend = finish;
+    utterance.onerror = finish;
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utterance);
+    window.setTimeout(finish, 8000);
+  });
 }
 
 export function isSpeechRecognitionSupported(): boolean {
@@ -203,9 +269,10 @@ export function interpretVoiceCommand(
   const clock = extractTime(spaced);
   if (clock.error) return { ok: false, spoken: clock.error };
 
+  const actionEstimated = !CANONICAL_ACTION_TAILS.has(actionTail);
   const tokens = splitPieces(clock.rest);
   if (tokens.length <= 1) {
-    const single = interpretSingle(action.action, compact(clock.rest), context);
+    const single = interpretSingle(action.action, compact(clock.rest), context, actionEstimated);
     if (!single.ok || !clock.time) return single;
     return { ...single, time: clock.time };
   }
@@ -218,21 +285,161 @@ export function interpretVoiceCommand(
   if (nameTokens.length === 0) {
     return { ok: false, spoken: "이름을 말하지 않았습니다. 다시 말해 주세요" };
   }
+  const spokenStore = store.status === "one" ? store.name : "";
   const resolved = resolvePeople(nameTokens, context.staff);
-  if (resolved.ok === false) return { ok: false, spoken: resolved.spoken };
+  if (resolved.ok === false) {
+    if (resolved.nameClarify) {
+      return {
+        ok: false,
+        spoken: resolved.nameClarify.question,
+        clarify: {
+          ...resolved.nameClarify,
+          action: action.action,
+          spokenStore,
+          time: clock.time,
+        },
+      };
+    }
+    return { ok: false, spoken: resolved.spoken };
+  }
 
+  const storeEstimated = store.status === "one" && store.score < 1;
   return decideGroup(
     action.action,
     resolved.people,
-    store.status === "one" ? store.name : "",
+    spokenStore,
     clock.time,
+    actionEstimated || storeEstimated,
   );
+}
+
+const YES_REPLIES = new Set(
+  [
+    "응",
+    "네",
+    "예",
+    "어",
+    "맞아",
+    "맞아요",
+    "맞습니다",
+    "ㅇㅇ",
+    "오케이",
+    "오케",
+    "ok",
+    "okay",
+    "그래",
+    "좋아",
+    "응응",
+    "네네",
+    "예스",
+    "웅",
+  ].map((word) => compact(word).toLowerCase()),
+);
+
+const NO_REPLIES = new Set(
+  ["아니", "아니야", "아니요", "아냐", "아니오", "취소", "노"].map((word) =>
+    compact(word).toLowerCase(),
+  ),
+);
+
+export function classifyVoiceReply(text: string): "yes" | "no" | "other" {
+  const key = compact(text).toLowerCase();
+  if (YES_REPLIES.has(key)) return "yes";
+  if (NO_REPLIES.has(key)) return "no";
+  return "other";
+}
+
+export function interpretVoiceHearings(
+  transcripts: string[],
+  context: VoiceContext,
+): VoiceDecision {
+  const unique: string[] = [];
+  for (const raw of transcripts) {
+    const text = raw.trim();
+    if (text && !unique.includes(text)) unique.push(text);
+  }
+  if (unique.length === 0) return { ok: false, spoken: "다시 말해 주세요" };
+  const decisions = unique.map((text) => interpretVoiceCommand(text, context));
+  return (
+    decisions.find((decision) => decision.ok && decision.confident) ||
+    decisions.find((decision) => decision.ok) ||
+    decisions.find((decision) => decision.ok === false && decision.clarify) ||
+    decisions[0]
+  );
+}
+
+export function applyNameClarification(
+  text: string,
+  pending: NameClarification,
+  context: VoiceContext,
+): VoiceDecision | null {
+  if (classifyVoiceReply(text) !== "other") return null;
+  const key = compact(text);
+  if (!key) return null;
+  let chosen = pending.options.find(
+    (option) => compact(option.speechName) === key || compact(option.name) === key,
+  );
+  if (!chosen) {
+    const scored = pending.options
+      .map((option) => ({
+        option,
+        score: Math.max(
+          jamoSimilarity(key, compact(option.speechName)),
+          jamoSimilarity(key, compact(option.name)),
+        ),
+      }))
+      .sort((a, b) => b.score - a.score);
+    if (
+      scored[0] &&
+      scored[0].score >= MATCH_THRESHOLD &&
+      (scored.length < 2 || scored[0].score - scored[1].score >= AMBIGUOUS_GAP)
+    ) {
+      chosen = scored[0].option;
+    }
+  }
+  if (!chosen) return null;
+  const person = context.staff.find((member) => member.name === chosen.name);
+  if (!person) return null;
+  const before: ResolvedPerson[] = [];
+  for (const item of pending.before) {
+    const member = context.staff.find((staff) => staff.name === item.name);
+    if (!member) return null;
+    before.push({ person: member, speechName: item.speechName, score: 1 });
+  }
+  const after = pending.afterTokens.length
+    ? resolvePeople(pending.afterTokens, context.staff)
+    : { ok: true as const, people: [] as ResolvedPerson[] };
+  if (after.ok === false) {
+    if (after.nameClarify) {
+      return {
+        ok: false,
+        spoken: after.nameClarify.question,
+        clarify: {
+          ...after.nameClarify,
+          before: [...pending.before, { name: person.name, speechName: chosen.speechName }],
+          action: pending.action,
+          spokenStore: pending.spokenStore,
+          time: pending.time,
+        },
+      };
+    }
+    return { ok: false, spoken: after.spoken };
+  }
+  const people = [
+    ...before,
+    { person, speechName: chosen.speechName, score: 1 },
+    ...after.people.map((item) => ({ ...item, score: 1 })),
+  ];
+  const decision = decideGroup(pending.action, people, pending.spokenStore, pending.time, false);
+  if (decision.ok) return { ...decision, confident: true };
+  return decision;
 }
 
 function interpretSingle(
   action: SpokenAction,
   remainder: string,
   context: VoiceContext,
+  actionEstimated: boolean,
 ): VoiceDecision {
   if (!remainder) return { ok: false, spoken: "이름을 말하지 않았습니다. 다시 말해 주세요" };
 
@@ -247,6 +454,22 @@ function interpretSingle(
     };
   }
   if (staffHit.status === "many") {
+    if (staffHit.options && staffHit.options.length === 2 && staffHit.consumed) {
+      const storeQuery = stripFiller(remainder.slice(staffHit.consumed));
+      const store = storeQuery ? matchCatalog(storeQuery, context.establishments) : null;
+      if (!storeQuery || store?.status === "one") {
+        const pending = nameClarify([], staffHit.options, []);
+        return {
+          ok: false,
+          spoken: pending.question,
+          clarify: {
+            ...pending,
+            action,
+            spokenStore: store?.status === "one" ? store.name : "",
+          },
+        };
+      }
+    }
     const label = staffHit.speechName;
     return {
       ok: false,
@@ -270,7 +493,14 @@ function interpretSingle(
     return { ok: false, spoken: "가게가 여러 곳과 비슷합니다. 다시 말해 주세요" };
   }
   const spokenStore = store?.status === "one" ? store.name : "";
-  return decideGroup(action, [{ person, speechName }], spokenStore, undefined);
+  const storeEstimated = store?.status === "one" && store.score < 1;
+  return decideGroup(
+    action,
+    [{ person, speechName, score: staffHit.hit.score }],
+    spokenStore,
+    undefined,
+    actionEstimated || storeEstimated,
+  );
 }
 
 function decideGroup(
@@ -278,6 +508,7 @@ function decideGroup(
   people: ResolvedPerson[],
   spokenStore: string,
   time: string | undefined,
+  estimated: boolean,
 ): VoiceDecision {
   const unique: ResolvedPerson[] = [];
   const seen = new Set<string>();
@@ -301,7 +532,7 @@ function decideGroup(
         spoken: `${listWithTopic(already.map((person) => person.speechName))} 이미 초이스 상태입니다`,
       };
     }
-    return accept("choice", unique, spokenStore, "초이스", time);
+    return accept("choice", unique, spokenStore, "초이스", time, undefined, estimated);
   }
 
   if (action === "cancel-choice") {
@@ -312,7 +543,7 @@ function decideGroup(
         spoken: `${listWithTopic(missing.map((person) => person.speechName))} 초이스 상태가 아닙니다`,
       };
     }
-    return accept("cancel-choice", unique, "", "초이스 취소", time);
+    return accept("cancel-choice", unique, "", "초이스 취소", time, undefined, estimated);
   }
 
   if (action === "progress") {
@@ -347,7 +578,7 @@ function decideGroup(
       if (!establishment) {
         return { ok: false, spoken: "가게 이름을 말하지 않았습니다. 다시 말해 주세요" };
       }
-      return accept("progress", unique, establishment, "진행", time);
+      return accept("progress", unique, establishment, "진행", time, undefined, estimated);
     }
     if (waiting.length !== unique.length) {
       const busy = unique.filter((person) => person.person.ongoingEstablishment?.trim());
@@ -365,7 +596,7 @@ function decideGroup(
     if (!spokenStore) {
       return { ok: false, spoken: "가게 이름을 말해 주세요" };
     }
-    return accept("progress-direct", unique, spokenStore, "진행", time);
+    return accept("progress-direct", unique, spokenStore, "진행", time, undefined, estimated);
   }
 
   if (action === "finish") {
@@ -376,7 +607,7 @@ function decideGroup(
         spoken: `${listWithTopic(missing.map((person) => person.speechName))} 진행 중이 아닙니다`,
       };
     }
-    return accept("finish", unique, "", "종료", time);
+    return accept("finish", unique, "", "종료", time, undefined, estimated);
   }
 
   if (action === "off") {
@@ -387,7 +618,7 @@ function decideGroup(
         spoken: `${listWithTopic(already.map((person) => person.speechName))} 이미 퇴근했습니다`,
       };
     }
-    return accept("off", unique, "", "퇴근", time);
+    return accept("off", unique, "", "퇴근", time, undefined, estimated);
   }
 
   if (action === "return") {
@@ -398,7 +629,7 @@ function decideGroup(
         spoken: `${listWithTopic(working.map((person) => person.speechName))} 퇴근 상태가 아닙니다`,
       };
     }
-    return accept("return", unique, "", "복귀", time);
+    return accept("return", unique, "", "복귀", time, undefined, estimated);
   }
 
   const inChoice = unique.filter((person) => person.person.inChoice);
@@ -425,7 +656,7 @@ function decideGroup(
     if (!establishment) {
       return { ok: false, spoken: "가게 이름을 말하지 않았습니다. 다시 말해 주세요" };
     }
-    return accept("bounce-choice", unique, establishment, "튕김", time);
+    return accept("bounce-choice", unique, establishment, "튕김", time, undefined, estimated);
   }
 
   const ongoing = notChoice.filter((person) => person.person.ongoingEstablishment?.trim());
@@ -437,20 +668,21 @@ function decideGroup(
     return accept("bounce-split", unique, spokenStore, "튕김", time, {
       ongoingNames: ongoing.map((person) => person.person.name),
       waitingNames: waiting.map((person) => person.person.name),
-    });
+    }, estimated);
   }
   if (ongoing.length > 0) {
     const stores = Array.from(
       new Set(ongoing.map((person) => person.person.ongoingEstablishment?.trim() || "").filter(Boolean)),
     );
-    return accept("bounce-ongoing", unique, stores.length === 1 ? stores[0] : "", "튕김", time);
+    return accept("bounce-ongoing", unique, stores.length === 1 ? stores[0] : "", "튕김", time, undefined, estimated);
   }
-  return accept("bounce-new", unique, spokenStore, "튕김", time);
+  return accept("bounce-new", unique, spokenStore, "튕김", time, undefined, estimated);
 }
 
 interface ResolvedPerson {
   person: VoiceRosterPerson;
   speechName: string;
+  score: number;
 }
 
 function accept(
@@ -460,12 +692,15 @@ function accept(
   label: string,
   time: string | undefined,
   extra?: { ongoingNames?: string[]; waitingNames?: string[] },
+  estimated = false,
 ): VoiceDecision {
   const speechNames = people.map((person) => person.speechName);
   const staffNames = people.map((person) => person.person.name);
   const spoken = establishmentName
     ? `${speechNames.join(", ")}, ${establishmentName}, ${label} 완료`
     : `${speechNames.join(", ")}, ${label} 완료`;
+  const question = spoken.replace(/ 완료$/, " 맞습니까?");
+  const nameEstimated = people.some((person) => person.score < 1);
   return {
     ok: true,
     action,
@@ -478,20 +713,63 @@ function accept(
     ongoingNames: extra?.ongoingNames,
     waitingNames: extra?.waitingNames,
     spoken,
+    confident: !estimated && !nameEstimated,
+    question,
+  };
+}
+
+function nameQuestion(options: { name: string; speechName: string }[]): string {
+  const joiner = hasBatchim(options[0].speechName) ? "과" : "와";
+  return `${options[0].speechName}${joiner} ${options[1].speechName} 중 누구입니까?`;
+}
+
+function clarificationOptions(
+  hits: { person: VoiceRosterPerson; speechName: string }[],
+): { name: string; speechName: string }[] {
+  const sameSpeech = hits.length === 2 && hits[0].speechName === hits[1].speechName;
+  return hits.map((hit) => ({
+    name: hit.person.name,
+    speechName: sameSpeech ? hit.person.name : hit.speechName,
+  }));
+}
+
+function nameClarify(
+  before: ResolvedPerson[],
+  options: { name: string; speechName: string }[],
+  afterTokens: string[],
+): Pick<NameClarification, "question" | "options" | "before" | "afterTokens"> {
+  return {
+    question: nameQuestion(options),
+    options,
+    before: before.map((person) => ({
+      name: person.person.name,
+      speechName: person.speechName,
+    })),
+    afterTokens,
   };
 }
 
 function resolvePeople(
   tokens: string[],
   roster: VoiceRosterPerson[],
-): { ok: true; people: ResolvedPerson[] } | { ok: false; spoken: string } {
+):
+  | { ok: true; people: ResolvedPerson[] }
+  | {
+      ok: false;
+      spoken: string;
+      nameClarify?: Pick<NameClarification, "question" | "options" | "before" | "afterTokens">;
+    } {
   const people: ResolvedPerson[] = [];
   const problems: string[] = [];
   let index = 0;
   while (index < tokens.length) {
     let chosen: { person: VoiceRosterPerson; speechName: string; span: number; score: number } | null =
       null;
-    let ambiguous: { speechName: string; span: number } | null = null;
+    let ambiguous: {
+      speechName: string;
+      span: number;
+      options?: { name: string; speechName: string }[];
+    } | null = null;
     const maxSpan = Math.min(3, tokens.length - index);
     for (let span = maxSpan; span >= 1; span -= 1) {
       const raw = tokens.slice(index, index + span).join("");
@@ -501,18 +779,22 @@ function resolvePeople(
         break;
       }
       if (hit.status === "many" && !ambiguous) {
-        ambiguous = { speechName: hit.speechName, span };
+        ambiguous = { speechName: hit.speechName, span, options: hit.options };
       }
       if (hit.status === "one" && !chosen) {
         chosen = { person: hit.person, speechName: hit.speechName, span, score: hit.score };
       }
     }
     if (chosen && (chosen.score === 1 || !ambiguous)) {
-      people.push({ person: chosen.person, speechName: chosen.speechName });
+      people.push({ person: chosen.person, speechName: chosen.speechName, score: chosen.score });
       index += chosen.span;
       continue;
     }
     if (ambiguous) {
+      if (ambiguous.options && ambiguous.options.length === 2 && problems.length === 0) {
+        const pending = nameClarify(people, ambiguous.options, tokens.slice(index + ambiguous.span));
+        return { ok: false, spoken: pending.question, nameClarify: pending };
+      }
       problems.push(`${ambiguous.speechName}${subjectParticle(ambiguous.speechName)} 여러 명입니다`);
       index += ambiguous.span;
       continue;
@@ -533,7 +815,7 @@ function resolvePeople(
 function peelStore(
   tokens: string[],
   establishments: string[],
-): { status: "none" } | { status: "many" } | { status: "one"; name: string; count: number } {
+): { status: "none" } | { status: "many" } | { status: "one"; name: string; count: number; score: number } {
   let best: { name: string; count: number; score: number } | null = null;
   const limit = Math.min(3, tokens.length - 1);
   for (let count = limit; count >= 1; count -= 1) {
@@ -554,7 +836,7 @@ function peelStore(
     }
   }
   if (!best) return { status: "none" };
-  return { status: "one", name: best.name, count: best.count };
+  return { status: "one", name: best.name, count: best.count, score: best.score };
 }
 
 function storeQueries(chunk: string[]): string[] {
@@ -570,7 +852,7 @@ function matchNameQuery(
   roster: VoiceRosterPerson[],
 ):
   | { status: "one"; person: VoiceRosterPerson; speechName: string; score: number }
-  | { status: "many"; speechName: string }
+  | { status: "many"; speechName: string; options?: { name: string; speechName: string }[] }
   | { status: "none" } {
   const full = scoreName(compact(raw), roster);
   const strippedText = stripNameParticle(compact(raw));
@@ -592,7 +874,12 @@ function matchNameQuery(
     options[0].person.name !== options[1].person.name &&
     options[0].score - options[1].score < AMBIGUOUS_GAP
   ) {
-    return { status: "many", speechName: options[0].speechName };
+    return {
+      status: "many",
+      speechName: options[0].speechName,
+      options:
+        options.length === 2 ? clarificationOptions(options) : undefined,
+    };
   }
   return options[0];
 }
@@ -602,7 +889,7 @@ function scoreName(
   roster: VoiceRosterPerson[],
 ):
   | { status: "one"; person: VoiceRosterPerson; speechName: string; score: number }
-  | { status: "many"; speechName: string }
+  | { status: "many"; speechName: string; options?: { name: string; speechName: string }[] }
   | { status: "none" } {
   if (needle.length < 2) return { status: "none" };
   const hits: { person: VoiceRosterPerson; score: number; speechName: string }[] = [];
@@ -625,17 +912,43 @@ function scoreName(
   hits.sort((a, b) => b.score - a.score);
   const best = hits[0];
   if (best.score === 1) {
-    const exact = hits.filter((hit) => hit.score === 1);
-    if (new Set(exact.map((hit) => hit.person.name)).size > 1) {
-      return { status: "many", speechName: best.speechName };
+    const exact = dedupeNameHits(hits.filter((hit) => hit.score === 1));
+    if (exact.length > 1) {
+      return {
+        status: "many",
+        speechName: best.speechName,
+        options: exact.length === 2 ? clarificationOptions(exact) : undefined,
+      };
     }
     return { status: "one", ...best };
   }
   const rival = hits.find(
     (hit) => hit.person.name !== best.person.name && best.score - hit.score < AMBIGUOUS_GAP,
   );
-  if (rival) return { status: "many", speechName: best.speechName };
+  if (rival) {
+    const close = dedupeNameHits(
+      hits.filter((hit) => best.score - hit.score < AMBIGUOUS_GAP),
+    );
+    return {
+      status: "many",
+      speechName: best.speechName,
+      options: close.length === 2 ? clarificationOptions(close) : undefined,
+    };
+  }
   return { status: "one", ...best };
+}
+
+function dedupeNameHits(
+  hits: { person: VoiceRosterPerson; speechName: string; score: number }[],
+): { person: VoiceRosterPerson; speechName: string; score: number }[] {
+  const seen = new Set<string>();
+  const unique = [];
+  for (const hit of hits) {
+    if (seen.has(hit.person.name)) continue;
+    seen.add(hit.person.name);
+    unique.push(hit);
+  }
+  return unique;
 }
 
 function splitPieces(text: string): string[] {
@@ -833,8 +1146,13 @@ function matchStaff(
   body: string,
   roster: VoiceRosterPerson[],
 ):
-  | { status: "one"; hit: { person: VoiceRosterPerson; speechName: string; consumed: number } }
-  | { status: "many"; speechName: string }
+  | { status: "one"; hit: { person: VoiceRosterPerson; speechName: string; consumed: number; score: number } }
+  | {
+      status: "many";
+      speechName: string;
+      consumed?: number;
+      options?: { name: string; speechName: string }[];
+    }
   | { status: "none" } {
   const hits: {
     person: VoiceRosterPerson;
@@ -874,7 +1192,15 @@ function matchStaff(
   if (best.score === 1) {
     const exactPeople = hits.filter((hit) => hit.score === 1 && hit.consumed === best.consumed);
     const names = new Set(exactPeople.map((hit) => hit.person.name));
-    if (names.size > 1) return { status: "many", speechName: best.speechName };
+    if (names.size > 1) {
+      const options = clarificationOptions(exactPeople);
+      return {
+        status: "many",
+        speechName: best.speechName,
+        consumed: best.consumed,
+        options: options.length === 2 ? options : undefined,
+      };
+    }
     return { status: "one", hit: best };
   }
 
@@ -882,7 +1208,13 @@ function matchStaff(
     (hit) => hit.person.name !== best.person.name && best.score - hit.score < AMBIGUOUS_GAP,
   );
   if (rival && rival.score >= MATCH_THRESHOLD) {
-    return { status: "many", speechName: best.speechName };
+    const close = dedupeNameHits(hits.filter((hit) => best.score - hit.score < AMBIGUOUS_GAP));
+    return {
+      status: "many",
+      speechName: best.speechName,
+      consumed: close.every((hit) => hit.score === close[0].score) ? best.consumed : undefined,
+      options: close.length === 2 ? clarificationOptions(close) : undefined,
+    };
   }
   return { status: "one", hit: best };
 }
