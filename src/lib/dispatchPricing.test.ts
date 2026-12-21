@@ -3,17 +3,23 @@ import test from "node:test";
 import {
   calculateDispatchMoney,
   calculateLegacyDispatchMoney,
+  hopperHourlyRate,
   planNewTableRebalance,
   repriceStaffDay,
   tableFullTimeCommission,
   tableHalfTimeCommission,
   tableOfficeTake,
+  HOPPER_HOURLY_RATE,
+  HOPPER_NEW_RULE_START_DATE,
+  LEGACY_HOPPER_HOURLY_RATE,
   TABLE_NEW_RULE_START_DATE,
   type DispatchPricingRecord,
 } from "./dispatchPricing";
 
 const NEW_DATE = TABLE_NEW_RULE_START_DATE;
 const OLD_DATE = "2026-12-06";
+const HOPPER_OLD_DATE = "2026-12-20";
+const HOPPER_NEW_DATE = HOPPER_NEW_RULE_START_DATE;
 
 function at(day: number, hour: number, minute: number): Date {
   return new Date(2026, 11, day, hour, minute, 0, 0);
@@ -475,15 +481,16 @@ test("12월 6일 커피의 올림·반티 해제·35분·내림은 기존 금액
   assert.equal(extra.staffPayment, 80000);
 });
 
-test("하퍼와 퍼블릭은 12월 7일 전후에도 금액이 같다", () => {
-  for (const date of [OLD_DATE, NEW_DATE]) {
+test("하퍼는 12월 20일까지 기존 단가이고 퍼블릭은 12월 21일 이후에도 같다", () => {
+  for (const date of [OLD_DATE, NEW_DATE, HOPPER_OLD_DATE]) {
+    const day = Number(date.slice(8, 10));
     const hopper = calculateDispatchMoney(
       record({
         id: `hopper-${date}`,
         date,
         systemType: "HOPPER",
         staffName: "하퍼 요셉",
-        start: at(date === OLD_DATE ? 6 : 7, 19, 0),
+        start: at(day, 19, 0),
         minutes: 60,
       }),
       [],
@@ -498,7 +505,7 @@ test("하퍼와 퍼블릭은 12월 7일 전후에도 금액이 같다", () => {
         date,
         systemType: "HOPPER",
         staffName: "하퍼 요셉",
-        start: at(date === OLD_DATE ? 6 : 7, 21, 0),
+        start: at(day, 21, 0),
         minutes: 30,
       }),
       [],
@@ -506,14 +513,17 @@ test("하퍼와 퍼블릭은 12월 7일 전후에도 금액이 같다", () => {
     assert.equal(hopperHalf.totalAmount, 50000);
     assert.equal(hopperHalf.commission, 10000);
     assert.equal(hopperHalf.staffPayment, 40000);
+  }
 
+  for (const date of [OLD_DATE, NEW_DATE, HOPPER_OLD_DATE, HOPPER_NEW_DATE]) {
+    const day = Number(date.slice(8, 10));
     const publicHour = calculateDispatchMoney(
       record({
         id: `public-${date}`,
         date,
         systemType: "PUBLIC",
         staffName: "퍼블릭 민서",
-        start: at(date === OLD_DATE ? 6 : 7, 19, 0),
+        start: at(day, 19, 0),
         minutes: 60,
       }),
       [],
@@ -522,6 +532,175 @@ test("하퍼와 퍼블릭은 12월 7일 전후에도 금액이 같다", () => {
     assert.equal(publicHour.commission, 10000);
     assert.equal(publicHour.staffPayment, 70000);
   }
+});
+
+test("하퍼 단가는 12월 21일부터 청구 11만이고 반타임은 그 절반이다", () => {
+  assert.equal(LEGACY_HOPPER_HOURLY_RATE, 100000);
+  assert.equal(HOPPER_HOURLY_RATE, 110000);
+  assert.equal(hopperHourlyRate(HOPPER_OLD_DATE), 100000);
+  assert.equal(hopperHourlyRate(HOPPER_NEW_DATE), 110000);
+  assert.equal(hopperHourlyRate("2026-12-22"), 110000);
+
+  const hopper = calculateDispatchMoney(
+    record({
+      id: "hopper-new",
+      date: HOPPER_NEW_DATE,
+      systemType: "HOPPER",
+      staffName: "하퍼 요셉",
+      start: at(21, 19, 0),
+      minutes: 60,
+    }),
+    [],
+  );
+  assert.equal(hopper.durationHours, 1);
+  assert.equal(hopper.totalAmount, 110000);
+  assert.equal(hopper.commission, 10000);
+  assert.equal(hopper.staffPayment, 100000);
+
+  const hopperHalf = calculateDispatchMoney(
+    record({
+      id: "hopper-new-half",
+      date: HOPPER_NEW_DATE,
+      systemType: "HOPPER",
+      staffName: "하퍼 요셉",
+      start: at(21, 21, 0),
+      minutes: 30,
+    }),
+    [],
+  );
+  assert.equal(hopperHalf.durationHours, 0.5);
+  assert.equal(hopperHalf.totalAmount, 55000);
+  assert.equal(hopperHalf.commission, 10000);
+  assert.equal(hopperHalf.staffPayment, 45000);
+
+  const laterDay = calculateDispatchMoney(
+    record({
+      id: "hopper-later",
+      date: "2026-12-22",
+      systemType: "HOPPER",
+      staffName: "하퍼 요셉",
+      start: at(22, 19, 0),
+      minutes: 60,
+    }),
+    [],
+  );
+  assert.equal(laterDay.totalAmount, 110000);
+  assert.equal(laterDay.staffPayment, 100000);
+});
+
+test("12월 21일 하퍼의 연장·반티·팁·추가 정타임은 새 청구 단가에 기존 단위 수수료를 쓴다", () => {
+  const extended = calculateDispatchMoney(
+    record({
+      id: "hopper-extend",
+      date: HOPPER_NEW_DATE,
+      systemType: "HOPPER",
+      staffName: "하퍼 요셉",
+      start: at(21, 19, 0),
+      minutes: 90,
+    }),
+    [],
+  );
+  assert.equal(extended.durationHours, 1.5);
+  assert.equal(extended.totalAmount, 165000);
+  assert.equal(extended.commission, 20000);
+  assert.equal(extended.staffPayment, 145000);
+
+  const twoHours = calculateDispatchMoney(
+    record({
+      id: "hopper-two",
+      date: HOPPER_NEW_DATE,
+      systemType: "HOPPER",
+      staffName: "하퍼 요셉",
+      start: at(21, 19, 0),
+      minutes: 120,
+    }),
+    [],
+  );
+  assert.equal(twoHours.durationHours, 2);
+  assert.equal(twoHours.totalAmount, 220000);
+  assert.equal(twoHours.commission, 20000);
+  assert.equal(twoHours.staffPayment, 200000);
+
+  const tipped = calculateDispatchMoney(
+    record({
+      id: "hopper-tip",
+      date: HOPPER_NEW_DATE,
+      systemType: "HOPPER",
+      staffName: "하퍼 요셉",
+      start: at(21, 19, 0),
+      minutes: 60,
+      tip: 5000,
+    }),
+    [],
+  );
+  assert.equal(tipped.totalAmount, 110000);
+  assert.equal(tipped.commission, 10000);
+  assert.equal(tipped.staffPayment, 105000);
+
+  const extra = calculateLegacyDispatchMoney(
+    record({
+      id: "hopper-extra",
+      date: HOPPER_NEW_DATE,
+      systemType: "HOPPER",
+      staffName: "하퍼 요셉",
+      start: at(21, 19, 0),
+      minutes: 60,
+      extraFullUnits: 1,
+    }),
+    [],
+  );
+  assert.equal(extra.durationHours, 2);
+  assert.equal(extra.totalAmount, 220000);
+  assert.equal(extra.commission, 20000);
+  assert.equal(extra.staffPayment, 200000);
+
+  const forcedHalf = calculateDispatchMoney(
+    record({
+      id: "hopper-force-half",
+      date: HOPPER_NEW_DATE,
+      systemType: "HOPPER",
+      staffName: "하퍼 요셉",
+      start: at(21, 19, 0),
+      minutes: 95,
+      isBanti: true,
+    }),
+    [],
+  );
+  assert.equal(forcedHalf.durationHours, 1.5);
+  assert.equal(forcedHalf.totalAmount, 165000);
+  assert.equal(forcedHalf.commission, 20000);
+  assert.equal(forcedHalf.staffPayment, 145000);
+});
+
+test("12월 20일 하퍼의 연장과 12월 21일 커피 단가는 그대로다", () => {
+  const oldExtended = calculateDispatchMoney(
+    record({
+      id: "hopper-old-extend",
+      date: HOPPER_OLD_DATE,
+      systemType: "HOPPER",
+      staffName: "하퍼 요셉",
+      start: at(20, 19, 0),
+      minutes: 90,
+    }),
+    [],
+  );
+  assert.equal(oldExtended.durationHours, 1.5);
+  assert.equal(oldExtended.totalAmount, 150000);
+  assert.equal(oldExtended.commission, 20000);
+  assert.equal(oldExtended.staffPayment, 130000);
+
+  const coffee = calculateDispatchMoney(
+    record({
+      id: "coffee-after-hopper",
+      date: HOPPER_NEW_DATE,
+      start: at(21, 19, 0),
+      minutes: 60,
+    }),
+    [],
+  );
+  assert.equal(coffee.totalAmount, 60000);
+  assert.equal(coffee.commission, 30000);
+  assert.equal(coffee.staffPayment, 30000);
 });
 
 test("같은 날 하퍼 기록은 커피 수수료에 끼지 않고 자기 금액을 유지한다", () => {
@@ -557,6 +736,44 @@ test("같은 날 하퍼 기록은 커피 수수료에 끼지 않고 자기 금�
   assert.deepEqual(
     patches.map((patch) => patch.id),
     ["table"],
+  );
+});
+
+test("12월 21일 같은 날 하퍼는 새 단가이고 커피 수수료 재분배에는 끼지 않는다", () => {
+  const hopper = record({
+    id: "hopper-new-day",
+    date: HOPPER_NEW_DATE,
+    systemType: "HOPPER",
+    staffName: "커피 한가람",
+    start: at(21, 19, 0),
+    minutes: 60,
+    durationHours: 1,
+    totalAmount: 100000,
+    commission: 10000,
+    staffPayment: 90000,
+  });
+  const table = record({
+    id: "table-new-day",
+    date: HOPPER_NEW_DATE,
+    start: at(21, 21, 0),
+    minutes: 60,
+    durationHours: 1,
+    totalAmount: 50000,
+    commission: 10000,
+    staffPayment: 40000,
+  });
+  const priced = repriceStaffDay([hopper, table]);
+  assert.equal(priced[0].totalAmount, 110000);
+  assert.equal(priced[0].commission, 10000);
+  assert.equal(priced[0].staffPayment, 100000);
+  assert.equal(priced[1].totalAmount, 60000);
+  assert.equal(priced[1].commission, 30000);
+  assert.equal(priced[1].staffPayment, 30000);
+
+  const patches = planNewTableRebalance([hopper, table]);
+  assert.deepEqual(
+    patches.map((patch) => patch.id),
+    ["table-new-day"],
   );
 });
 
