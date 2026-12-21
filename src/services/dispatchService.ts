@@ -759,6 +759,7 @@ export const syncStaffDailyStats = async (staffName: string, date: string) => {
 
     // 새 커피 규칙은 같은 날 기록의 수수료를 시간 기준으로 다시 나눈 뒤 한 번에 고친다.
     // 12월 6일 이전 기록과 하퍼/퍼블릭은 이 배치에 넣지 않는다.
+    // 하퍼 금액은 아래 기존 재계산에서 날짜별 단가로 다시 맞춘다.
     const newRulePatches = planNewTableRebalance(records).filter((patch) => {
       const stored = records.find((record) => record.id === patch.id);
       return !!stored && usesNewTablePricing(stored.date, stored.systemType) && stored.date >= TABLE_NEW_RULE_START_DATE;

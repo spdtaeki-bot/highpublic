@@ -2,12 +2,25 @@ import { SYSTEM_RATES, type SystemType } from "../types";
 
 /**
  * 커피(TABLE) 새 단가·사무실 수수료가 적용되는 첫 영업일.
- * 이 날짜보다 앞선 TABLE 기록과 HOPPER/PUBLIC 기록은 기존 계산을 그대로 쓴다.
+ * 이 날짜보다 앞선 TABLE 기록과 PUBLIC 기록은 기존 계산을 그대로 쓴다.
+ * HOPPER 단가는 HOPPER_NEW_RULE_START_DATE 로 따로 가른다.
  */
 export const TABLE_NEW_RULE_START_DATE = "2026-12-07";
 
 /** 2026-12-06까지 커피 정타임 단가. 새 규칙 날짜에는 쓰지 않는다. */
 export const LEGACY_TABLE_HOURLY_RATE = 50000;
+
+/**
+ * 하퍼(HOPPER) 새 TC 단가가 적용되는 첫 영업일.
+ * 이 날짜보다 앞선 HOPPER 기록은 청구 10만·지급 9만(단위 수수료 1만)을 그대로 쓴다.
+ */
+export const HOPPER_NEW_RULE_START_DATE = "2026-12-21";
+
+/** 2026-12-20까지 하퍼 정타임 청구 단가. 새 규칙 날짜에는 쓰지 않는다. */
+export const LEGACY_HOPPER_HOURLY_RATE = 100000;
+
+/** 2026-12-21부터 하퍼 정타임 청구 단가. 반타임은 이 금액의 절반이다. */
+export const HOPPER_HOURLY_RATE = 110000;
 
 export const TABLE_FULL_TIME_PRICE = 60000;
 export const TABLE_HALF_TIME_PRICE = 30000;
@@ -74,6 +87,24 @@ export function usesNewTablePricing(
     typeof date === "string" &&
     date >= TABLE_NEW_RULE_START_DATE
   );
+}
+
+export function usesNewHopperPricing(
+  date: string | undefined,
+  systemType: SystemType | undefined,
+): boolean {
+  return (
+    systemType === "HOPPER" &&
+    typeof date === "string" &&
+    date >= HOPPER_NEW_RULE_START_DATE
+  );
+}
+
+/** 하퍼 청구 단가. 반타임(0.5T)은 별도 상수가 아니라 이 단가에 시간을 곱한다. */
+export function hopperHourlyRate(date: string | undefined): number {
+  return usesNewHopperPricing(date, "HOPPER")
+    ? HOPPER_HOURLY_RATE
+    : LEGACY_HOPPER_HOURLY_RATE;
 }
 
 export function tableFullTimeCommission(fullCount: number): number {
@@ -283,7 +314,10 @@ export function calculateLegacyDispatchMoney(
     }
     commission = fullHoursCommission + bantiCommission;
   } else {
-    const rate = SYSTEM_RATES[data.systemType];
+    const rate =
+      data.systemType === "HOPPER"
+        ? hopperHourlyRate(data.date)
+        : SYSTEM_RATES[data.systemType];
     totalAmount = duration.effectiveHours * rate;
     commission = duration.currentRecordUnits * LEGACY_PUBLIC_HOPPER_UNIT_COMMISSION;
   }
