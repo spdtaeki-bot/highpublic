@@ -1172,7 +1172,7 @@ export function SettlementView({
             <span className="bg-stone-800 text-stone-300 px-2 py-0.5 rounded-md font-bold whitespace-nowrap">
               총 {grandTotals.totalStaffCount}명 ({grandTotals.totalDispatches}건)
             </span>
-            <span className="text-stone-400 text-[11px] whitespace-nowrap">
+            <span className="text-stone-400 text-[11px] whitespace-normal leading-snug">
               {selectedDate && selectedDate >= PUBLIC_NEW_RULE_START_DATE
                 ? "• 직속(하퍼·퍼블릭: 지급액-2만 / 커피: 지급액 그대로) / 위탁(6자+): 하퍼·커피 수금액-3만+팁, 퍼블릭 수금액-2만+팁(운영비 0)"
                 : "• 직속(하퍼: 지급액-2만 / 커피·퍼블릭: 지급액 그대로) / 위탁(6자+): 수금액 - 3만원 + 팁"}
@@ -1251,7 +1251,7 @@ export function SettlementView({
             grandTotals.delegatedUnpaidStaffCount,
             "border-purple-200/60",
           )}
-          <div className="text-[10px] text-purple-600/90 font-medium mt-2 pt-2 border-t border-purple-200/60 whitespace-nowrap">
+          <div className="text-[10px] text-purple-600/90 font-medium mt-2 pt-2 border-t border-purple-200/60 whitespace-normal leading-snug">
             {selectedDate && selectedDate >= PUBLIC_NEW_RULE_START_DATE
               ? "하퍼·커피: 수금액 - 30,000원 + 팁 / 퍼블릭: 수금액 - 20,000원 + 팁 (운영비 0원)"
               : "6자 형식 (수금액 - 30,000원 + 팁)"}
