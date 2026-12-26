@@ -89,6 +89,7 @@ import {
   BouncedRecord,
   ActiveChoice,
 } from "./types";
+import { calculateExpectedDeposit } from "./lib/dispatchPricing";
 import {
   addDispatch,
   updateDispatch,
@@ -7906,20 +7907,14 @@ function ListView({
                         staffGroups[name].totalStaffPayment;
                       const totalTip = staffGroups[name].totalTip || 0;
 
-                      let expectedDeposit = 0;
-                      if (isDirect) {
-                        if (totalStaffPayment > 0) {
-                          if (effType === "HOPPER") {
-                            expectedDeposit = totalStaffPayment - 20000;
-                          } else {
-                            expectedDeposit = totalStaffPayment;
-                          }
-                        }
-                      } else {
-                        if (totalCollection > 0) {
-                          expectedDeposit = totalCollection - 30000 + totalTip;
-                        }
-                      }
+                      const expectedDeposit = calculateExpectedDeposit({
+                        date: selectedDate,
+                        isDirect,
+                        staffType: effType,
+                        totalStaffPayment,
+                        totalCollection,
+                        totalTip,
+                      });
 
                       return (
                         <div className="p-1 rounded-lg flex justify-between items-center px-2 col-span-2 bg-indigo-600 text-white shadow-2xs">
