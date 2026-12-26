@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   calculateDispatchMoney,
+  calculateExpectedDeposit,
   calculateLegacyDispatchMoney,
   hopperHourlyRate,
   planNewTableRebalance,
+  publicHourlyRate,
   repriceStaffDay,
   tableFullTimeCommission,
   tableHalfTimeCommission,
@@ -12,6 +14,12 @@ import {
   HOPPER_HOURLY_RATE,
   HOPPER_NEW_RULE_START_DATE,
   LEGACY_HOPPER_HOURLY_RATE,
+  LEGACY_PUBLIC_HOURLY_RATE,
+  PUBLIC_ATTENDANCE_FEE,
+  PUBLIC_HOURLY_RATE,
+  PUBLIC_NEW_RULE_START_DATE,
+  PUBLIC_OPERATING_FEE,
+  PUBLIC_UNIT_COMMISSION,
   TABLE_NEW_RULE_START_DATE,
   type DispatchPricingRecord,
 } from "./dispatchPricing";
@@ -20,6 +28,8 @@ const NEW_DATE = TABLE_NEW_RULE_START_DATE;
 const OLD_DATE = "2026-12-06";
 const HOPPER_OLD_DATE = "2026-12-20";
 const HOPPER_NEW_DATE = HOPPER_NEW_RULE_START_DATE;
+const PUBLIC_OLD_DATE = "2026-12-20";
+const PUBLIC_NEW_DATE = PUBLIC_NEW_RULE_START_DATE;
 
 function at(day: number, hour: number, minute: number): Date {
   return new Date(2026, 11, day, hour, minute, 0, 0);
@@ -481,7 +491,7 @@ test("12월 6일 커피의 올림·반티 해제·35분·내림은 기존 금액
   assert.equal(extra.staffPayment, 80000);
 });
 
-test("하퍼는 12월 20일까지 기존 단가이고 퍼블릭은 12월 21일 이후에도 같다", () => {
+test("하퍼는 12월 20일까지 기존 단가이고 퍼블릭은 12월 20일까지 기존 단가다", () => {
   for (const date of [OLD_DATE, NEW_DATE, HOPPER_OLD_DATE]) {
     const day = Number(date.slice(8, 10));
     const hopper = calculateDispatchMoney(
@@ -515,7 +525,7 @@ test("하퍼는 12월 20일까지 기존 단가이고 퍼블릭은 12월 21일 �
     assert.equal(hopperHalf.staffPayment, 40000);
   }
 
-  for (const date of [OLD_DATE, NEW_DATE, HOPPER_OLD_DATE, HOPPER_NEW_DATE]) {
+  for (const date of [OLD_DATE, NEW_DATE, HOPPER_OLD_DATE]) {
     const day = Number(date.slice(8, 10));
     const publicHour = calculateDispatchMoney(
       record({
@@ -774,6 +784,341 @@ test("12월 21일 같은 날 하퍼는 새 단가이고 커피 수수료 재분�
   assert.deepEqual(
     patches.map((patch) => patch.id),
     ["table-new-day"],
+  );
+});
+
+test("퍼블릭 단가는 12월 21일부터 청구 9만이고 반타임은 그 절반이다", () => {
+  assert.equal(LEGACY_PUBLIC_HOURLY_RATE, 80000);
+  assert.equal(PUBLIC_HOURLY_RATE, 90000);
+  assert.equal(PUBLIC_UNIT_COMMISSION, 10000);
+  assert.equal(PUBLIC_ATTENDANCE_FEE, 20000);
+  assert.equal(PUBLIC_OPERATING_FEE, 0);
+  assert.equal(publicHourlyRate(PUBLIC_OLD_DATE), 80000);
+  assert.equal(publicHourlyRate(PUBLIC_NEW_DATE), 90000);
+  assert.equal(publicHourlyRate("2026-12-22"), 90000);
+
+  const publicHour = calculateDispatchMoney(
+    record({
+      id: "public-new",
+      date: PUBLIC_NEW_DATE,
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(21, 19, 0),
+      minutes: 60,
+    }),
+    [],
+  );
+  assert.equal(publicHour.durationHours, 1);
+  assert.equal(publicHour.totalAmount, 90000);
+  assert.equal(publicHour.commission, 10000);
+  assert.equal(publicHour.staffPayment, 80000);
+
+  const publicHalf = calculateDispatchMoney(
+    record({
+      id: "public-new-half",
+      date: PUBLIC_NEW_DATE,
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(21, 21, 0),
+      minutes: 30,
+    }),
+    [],
+  );
+  assert.equal(publicHalf.durationHours, 0.5);
+  assert.equal(publicHalf.totalAmount, 45000);
+  assert.equal(publicHalf.commission, 10000);
+  assert.equal(publicHalf.staffPayment, 35000);
+
+  const laterDay = calculateDispatchMoney(
+    record({
+      id: "public-later",
+      date: "2026-12-22",
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(22, 19, 0),
+      minutes: 60,
+    }),
+    [],
+  );
+  assert.equal(laterDay.totalAmount, 90000);
+  assert.equal(laterDay.staffPayment, 80000);
+});
+
+test("12월 20일 퍼블릭 반타임과 12월 21일 하퍼·커피 단가는 그대로다", () => {
+  const oldHalf = calculateDispatchMoney(
+    record({
+      id: "public-old-half",
+      date: PUBLIC_OLD_DATE,
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(20, 21, 0),
+      minutes: 30,
+    }),
+    [],
+  );
+  assert.equal(oldHalf.durationHours, 0.5);
+  assert.equal(oldHalf.totalAmount, 40000);
+  assert.equal(oldHalf.commission, 10000);
+  assert.equal(oldHalf.staffPayment, 30000);
+
+  const hopper = calculateDispatchMoney(
+    record({
+      id: "hopper-after-public",
+      date: PUBLIC_NEW_DATE,
+      systemType: "HOPPER",
+      staffName: "하퍼 요셉",
+      start: at(21, 19, 0),
+      minutes: 60,
+    }),
+    [],
+  );
+  assert.equal(hopper.totalAmount, 110000);
+  assert.equal(hopper.commission, 10000);
+  assert.equal(hopper.staffPayment, 100000);
+
+  const coffee = calculateDispatchMoney(
+    record({
+      id: "coffee-after-public",
+      date: PUBLIC_NEW_DATE,
+      start: at(21, 19, 0),
+      minutes: 60,
+    }),
+    [],
+  );
+  assert.equal(coffee.totalAmount, 60000);
+  assert.equal(coffee.commission, 30000);
+  assert.equal(coffee.staffPayment, 30000);
+});
+
+test("12월 21일 퍼블릭의 연장·반티·팁·추가 정타임은 새 청구 단가에 기존 단위 수수료를 쓴다", () => {
+  const extended = calculateDispatchMoney(
+    record({
+      id: "public-extend",
+      date: PUBLIC_NEW_DATE,
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(21, 19, 0),
+      minutes: 90,
+    }),
+    [],
+  );
+  assert.equal(extended.durationHours, 1.5);
+  assert.equal(extended.totalAmount, 135000);
+  assert.equal(extended.commission, 20000);
+  assert.equal(extended.staffPayment, 115000);
+
+  const twoHours = calculateDispatchMoney(
+    record({
+      id: "public-two",
+      date: PUBLIC_NEW_DATE,
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(21, 19, 0),
+      minutes: 120,
+    }),
+    [],
+  );
+  assert.equal(twoHours.totalAmount, 180000);
+  assert.equal(twoHours.commission, 20000);
+  assert.equal(twoHours.staffPayment, 160000);
+
+  const tipped = calculateDispatchMoney(
+    record({
+      id: "public-tip",
+      date: PUBLIC_NEW_DATE,
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(21, 19, 0),
+      minutes: 60,
+      tip: 5000,
+    }),
+    [],
+  );
+  assert.equal(tipped.totalAmount, 90000);
+  assert.equal(tipped.commission, 10000);
+  assert.equal(tipped.staffPayment, 85000);
+
+  const extra = calculateLegacyDispatchMoney(
+    record({
+      id: "public-extra",
+      date: PUBLIC_NEW_DATE,
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(21, 19, 0),
+      minutes: 60,
+      extraFullUnits: 1,
+    }),
+    [],
+  );
+  assert.equal(extra.durationHours, 2);
+  assert.equal(extra.totalAmount, 180000);
+  assert.equal(extra.commission, 20000);
+  assert.equal(extra.staffPayment, 160000);
+
+  const forcedHalf = calculateDispatchMoney(
+    record({
+      id: "public-force-half",
+      date: PUBLIC_NEW_DATE,
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(21, 19, 0),
+      minutes: 95,
+      isBanti: true,
+    }),
+    [],
+  );
+  assert.equal(forcedHalf.durationHours, 1.5);
+  assert.equal(forcedHalf.totalAmount, 135000);
+  assert.equal(forcedHalf.commission, 20000);
+  assert.equal(forcedHalf.staffPayment, 115000);
+});
+
+test("퍼블릭 최종입금은 12월 20일까지 기존 공제이고 12월 21일부터 출근비 2만·운영비 0원이다", () => {
+  const oldHour = calculateDispatchMoney(
+    record({
+      id: "public-old-deposit",
+      date: PUBLIC_OLD_DATE,
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(20, 19, 0),
+      minutes: 60,
+    }),
+    [],
+  );
+  assert.equal(
+    calculateExpectedDeposit({
+      date: PUBLIC_OLD_DATE,
+      isDirect: true,
+      staffType: "PUBLIC",
+      totalStaffPayment: oldHour.staffPayment,
+      totalCollection: oldHour.totalAmount,
+      totalTip: 0,
+    }),
+    70000,
+  );
+  assert.equal(
+    calculateExpectedDeposit({
+      date: PUBLIC_OLD_DATE,
+      isDirect: false,
+      staffType: "PUBLIC",
+      totalStaffPayment: oldHour.staffPayment,
+      totalCollection: oldHour.totalAmount,
+      totalTip: 0,
+    }),
+    50000,
+  );
+
+  const newHour = calculateDispatchMoney(
+    record({
+      id: "public-new-deposit",
+      date: PUBLIC_NEW_DATE,
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(21, 19, 0),
+      minutes: 60,
+    }),
+    [],
+  );
+  assert.equal(
+    calculateExpectedDeposit({
+      date: PUBLIC_NEW_DATE,
+      isDirect: true,
+      staffType: "PUBLIC",
+      totalStaffPayment: newHour.staffPayment,
+      totalCollection: newHour.totalAmount,
+      totalTip: 0,
+    }),
+    60000,
+  );
+  assert.equal(
+    calculateExpectedDeposit({
+      date: PUBLIC_NEW_DATE,
+      isDirect: false,
+      staffType: "PUBLIC",
+      totalStaffPayment: newHour.staffPayment,
+      totalCollection: newHour.totalAmount,
+      totalTip: 0,
+    }),
+    60000,
+  );
+
+  const newHalf = calculateDispatchMoney(
+    record({
+      id: "public-new-half-deposit",
+      date: PUBLIC_NEW_DATE,
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(21, 21, 0),
+      minutes: 30,
+    }),
+    [],
+  );
+  assert.equal(
+    calculateExpectedDeposit({
+      date: PUBLIC_NEW_DATE,
+      isDirect: true,
+      staffType: "PUBLIC",
+      totalStaffPayment: newHalf.staffPayment,
+      totalCollection: newHalf.totalAmount,
+      totalTip: 0,
+    }),
+    15000,
+  );
+  assert.equal(
+    calculateExpectedDeposit({
+      date: PUBLIC_NEW_DATE,
+      isDirect: false,
+      staffType: "PUBLIC",
+      totalStaffPayment: newHalf.staffPayment,
+      totalCollection: newHalf.totalAmount,
+      totalTip: 0,
+    }),
+    15000,
+  );
+
+  assert.equal(
+    calculateExpectedDeposit({
+      date: PUBLIC_NEW_DATE,
+      isDirect: true,
+      staffType: "HOPPER",
+      totalStaffPayment: 100000,
+      totalCollection: 110000,
+      totalTip: 0,
+    }),
+    80000,
+  );
+  assert.equal(
+    calculateExpectedDeposit({
+      date: PUBLIC_NEW_DATE,
+      isDirect: false,
+      staffType: "HOPPER",
+      totalStaffPayment: 100000,
+      totalCollection: 110000,
+      totalTip: 0,
+    }),
+    80000,
+  );
+  assert.equal(
+    calculateExpectedDeposit({
+      date: PUBLIC_NEW_DATE,
+      isDirect: true,
+      staffType: "COFFEE",
+      totalStaffPayment: 30000,
+      totalCollection: 60000,
+      totalTip: 0,
+    }),
+    30000,
+  );
+  assert.equal(
+    calculateExpectedDeposit({
+      date: PUBLIC_NEW_DATE,
+      isDirect: false,
+      staffType: "COFFEE",
+      totalStaffPayment: 30000,
+      totalCollection: 60000,
+      totalTip: 0,
+    }),
+    30000,
   );
 });
 
