@@ -623,6 +623,7 @@ export function SettlementView({
       // 직속 퍼블릭: 2026-12-21부터 지급액 - 20,000원(출근비) - 운영비 0원, 그 전은 지급액 그대로
       // 직속 커피: 지급액 그대로 (-2만원 차감 없음)
       // 위탁 (6자 형식, e.g. 하퍼 요셉 시크): 수금액 - 30,000원 + 팁
+      // 위탁 퍼블릭: 2026-12-21부터 수금액 - 20,000원(출근비) - 운영비 0원 + 팁
       const expectedDeposit = calculateExpectedDeposit({
         date: selectedDate,
         isDirect: parsed.isDirect,
@@ -1173,7 +1174,7 @@ export function SettlementView({
             </span>
             <span className="text-stone-400 text-[11px] whitespace-nowrap">
               {selectedDate && selectedDate >= PUBLIC_NEW_RULE_START_DATE
-                ? "• 직속(하퍼·퍼블릭: 지급액-2만 / 커피: 지급액 그대로) / 위탁(6자+): 수금액 - 3만원 + 팁"
+                ? "• 직속(하퍼·퍼블릭: 지급액-2만 / 커피: 지급액 그대로) / 위탁(6자+): 하퍼·커피 수금액-3만+팁, 퍼블릭 수금액-2만+팁(운영비 0)"
                 : "• 직속(하퍼: 지급액-2만 / 커피·퍼블릭: 지급액 그대로) / 위탁(6자+): 수금액 - 3만원 + 팁"}
             </span>
           </div>
@@ -1252,7 +1253,7 @@ export function SettlementView({
           )}
           <div className="text-[10px] text-purple-600/90 font-medium mt-2 pt-2 border-t border-purple-200/60 whitespace-nowrap">
             {selectedDate && selectedDate >= PUBLIC_NEW_RULE_START_DATE
-              ? "6자 형식 (수금액 - 30,000원 + 팁, 퍼블릭 운영비 0원)"
+              ? "하퍼·커피: 수금액 - 30,000원 + 팁 / 퍼블릭: 수금액 - 20,000원 + 팁 (운영비 0원)"
               : "6자 형식 (수금액 - 30,000원 + 팁)"}
           </div>
         </div>

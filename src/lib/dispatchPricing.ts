@@ -48,7 +48,7 @@ export const PUBLIC_OPERATING_FEE = 0;
 /** 직속 하퍼 출근비. 날짜와 관계없이 지급액에서 뺀다. */
 export const HOPPER_DIRECT_ATTENDANCE_FEE = 20000;
 
-/** 위탁 최종입금에서 수금액 기준으로 빼는 기존 금액. */
+/** 위탁 최종입금에서 수금액 기준으로 빼는 기존 금액. 운영비 1만 + 출근비 2만. */
 export const DELEGATED_OFFICE_DEDUCTION = 30000;
 
 export const TABLE_FULL_TIME_PRICE = 60000;
@@ -161,7 +161,8 @@ export type SettlementStaffKind = "HOPPER" | "PUBLIC" | "COFFEE";
  * 직속 하퍼는 지급액 − 출근비 2만.
  * 직속 퍼블릭은 2026-12-21부터 지급액 − 출근비 2만 − 운영비 0원이고, 그 전은 지급액 그대로다.
  * 직속 커피는 지급액 그대로다.
- * 위탁은 수금액 − 3만 + 팁이고, 퍼블릭은 2026-12-21부터 운영비 0원을 더 빼지 않는다.
+ * 위탁은 수금액 − 3만(운영비 1만 + 출근비 2만) + 팁이다.
+ * 퍼블릭 위탁은 2026-12-21부터 수금액 − 출근비 2만 − 운영비 0원 + 팁이다.
  */
 export function calculateExpectedDeposit(input: {
   date: string | undefined;
@@ -192,13 +193,10 @@ export function calculateExpectedDeposit(input: {
   }
 
   if (!(totalCollection > 0)) return 0;
-  const publicOperatingFee = usesNewPublicPricing(
-    date,
-    staffType === "PUBLIC" ? "PUBLIC" : undefined,
-  )
-    ? PUBLIC_OPERATING_FEE
-    : 0;
-  return totalCollection - DELEGATED_OFFICE_DEDUCTION - publicOperatingFee + totalTip;
+  if (usesNewPublicPricing(date, staffType === "PUBLIC" ? "PUBLIC" : undefined)) {
+    return totalCollection - (PUBLIC_ATTENDANCE_FEE + PUBLIC_OPERATING_FEE) + totalTip;
+  }
+  return totalCollection - DELEGATED_OFFICE_DEDUCTION + totalTip;
 }
 
 export function tableFullTimeCommission(fullCount: number): number {

@@ -1039,7 +1039,7 @@ test("퍼블릭 최종입금은 12월 20일까지 기존 공제이고 12월 21�
       totalCollection: newHour.totalAmount,
       totalTip: 0,
     }),
-    60000,
+    70000,
   );
 
   const newHalf = calculateDispatchMoney(
@@ -1073,7 +1073,43 @@ test("퍼블릭 최종입금은 12월 20일까지 기존 공제이고 12월 21�
       totalCollection: newHalf.totalAmount,
       totalTip: 0,
     }),
-    15000,
+    25000,
+  );
+
+  const newExtended = calculateDispatchMoney(
+    record({
+      id: "public-new-extend-deposit",
+      date: PUBLIC_NEW_DATE,
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(21, 19, 0),
+      minutes: 90,
+    }),
+    [],
+  );
+  assert.equal(newExtended.totalAmount, 135000);
+  assert.equal(newExtended.staffPayment, 115000);
+  assert.equal(
+    calculateExpectedDeposit({
+      date: PUBLIC_NEW_DATE,
+      isDirect: true,
+      staffType: "PUBLIC",
+      totalStaffPayment: newExtended.staffPayment,
+      totalCollection: newExtended.totalAmount,
+      totalTip: 0,
+    }),
+    95000,
+  );
+  assert.equal(
+    calculateExpectedDeposit({
+      date: PUBLIC_NEW_DATE,
+      isDirect: false,
+      staffType: "PUBLIC",
+      totalStaffPayment: newExtended.staffPayment,
+      totalCollection: newExtended.totalAmount,
+      totalTip: 0,
+    }),
+    115000,
   );
 
   assert.equal(
