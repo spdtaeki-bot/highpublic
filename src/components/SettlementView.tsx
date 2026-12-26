@@ -20,6 +20,10 @@ import { format, parseISO } from "date-fns";
 import { ko } from "date-fns/locale";
 import { DispatchRecord, Staff, BouncedRecord } from "../types";
 import {
+  calculateExpectedDeposit,
+  PUBLIC_NEW_RULE_START_DATE,
+} from "../lib/dispatchPricing";
+import {
   payUnpaidDispatches,
   updateDispatch,
 } from "../services/dispatchService";
@@ -616,22 +620,17 @@ export function SettlementView({
 
       // Expected Deposit formula (최종입금금액):
       // 직속 하퍼: 지급액 - 20,000원
+      // 직속 퍼블릭: 2026-12-21부터 지급액 - 20,000원(출근비) - 운영비 0원, 그 전은 지급액 그대로
       // 직속 커피: 지급액 그대로 (-2만원 차감 없음)
       // 위탁 (6자 형식, e.g. 하퍼 요셉 시크): 수금액 - 30,000원 + 팁
-      let expectedDeposit = 0;
-      if (parsed.isDirect) {
-        if (totalStaffPayment > 0) {
-          if (effType === "HOPPER") {
-            expectedDeposit = totalStaffPayment - 20000;
-          } else {
-            expectedDeposit = totalStaffPayment;
-          }
-        }
-      } else {
-        if (totalCollection > 0) {
-          expectedDeposit = totalCollection - 30000 + totalTip;
-        }
-      }
+      const expectedDeposit = calculateExpectedDeposit({
+        date: selectedDate,
+        isDirect: parsed.isDirect,
+        staffType: effType,
+        totalStaffPayment,
+        totalCollection,
+        totalTip,
+      });
 
       if (!map[groupAffiliationKey]) {
         map[groupAffiliationKey] = {
@@ -741,7 +740,7 @@ export function SettlementView({
       if (!a.isDirect && b.isDirect) return 1;
       return a.affiliationName.localeCompare(b.affiliationName, "ko");
     });
-  }, [staffGroups, staff, offStaffIds, checkInTimes, workingStaffIds]);
+  }, [staffGroups, staff, offStaffIds, checkInTimes, workingStaffIds, selectedDate]);
 
   // Selected Affiliation for Batch Modal
   const activeBatchGroup = useMemo(() => {
@@ -1173,7 +1172,9 @@ export function SettlementView({
               총 {grandTotals.totalStaffCount}명 ({grandTotals.totalDispatches}건)
             </span>
             <span className="text-stone-400 text-[11px] whitespace-nowrap">
-              • 직속(하퍼: 지급액-2만 / 커피: 지급액 그대로) / 위탁(6자+): 수금액 - 3만원 + 팁
+              {selectedDate && selectedDate >= PUBLIC_NEW_RULE_START_DATE
+                ? "• 직속(하퍼·퍼블릭: 지급액-2만 / 커피: 지급액 그대로) / 위탁(6자+): 수금액 - 3만원 + 팁"
+                : "• 직속(하퍼: 지급액-2만 / 커피·퍼블릭: 지급액 그대로) / 위탁(6자+): 수금액 - 3만원 + 팁"}
             </span>
           </div>
         </div>
@@ -1211,7 +1212,9 @@ export function SettlementView({
             "border-amber-200/60",
           )}
           <div className="text-[10px] text-amber-600/90 font-medium mt-2 pt-2 border-t border-amber-200/60 whitespace-nowrap">
-            하퍼: 지급액 - 20,000원 / 커피: 지급액 그대로
+            {selectedDate && selectedDate >= PUBLIC_NEW_RULE_START_DATE
+              ? "하퍼·퍼블릭: 지급액 - 20,000원 / 커피: 지급액 그대로"
+              : "하퍼: 지급액 - 20,000원 / 커피·퍼블릭: 지급액 그대로"}
           </div>
         </div>
 
@@ -1248,7 +1251,9 @@ export function SettlementView({
             "border-purple-200/60",
           )}
           <div className="text-[10px] text-purple-600/90 font-medium mt-2 pt-2 border-t border-purple-200/60 whitespace-nowrap">
-            6자 형식 (수금액 - 30,000원 + 팁)
+            {selectedDate && selectedDate >= PUBLIC_NEW_RULE_START_DATE
+              ? "6자 형식 (수금액 - 30,000원 + 팁, 퍼블릭 운영비 0원)"
+              : "6자 형식 (수금액 - 30,000원 + 팁)"}
           </div>
         </div>
       </div>

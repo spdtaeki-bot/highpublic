@@ -2,8 +2,9 @@ import { SYSTEM_RATES, type SystemType } from "../types";
 
 /**
  * 커피(TABLE) 새 단가·사무실 수수료가 적용되는 첫 영업일.
- * 이 날짜보다 앞선 TABLE 기록과 PUBLIC 기록은 기존 계산을 그대로 쓴다.
+ * 이 날짜보다 앞선 TABLE 기록은 기존 계산을 그대로 쓴다.
  * HOPPER 단가는 HOPPER_NEW_RULE_START_DATE 로 따로 가른다.
+ * PUBLIC 단가·출근비는 PUBLIC_NEW_RULE_START_DATE 로 따로 가른다.
  */
 export const TABLE_NEW_RULE_START_DATE = "2026-12-07";
 
@@ -21,6 +22,34 @@ export const LEGACY_HOPPER_HOURLY_RATE = 100000;
 
 /** 2026-12-21부터 하퍼 정타임 청구 단가. 반타임은 이 금액의 절반이다. */
 export const HOPPER_HOURLY_RATE = 110000;
+
+/**
+ * 퍼블릭(PUBLIC) 새 TC·출근비·운영비가 적용되는 첫 영업일.
+ * 이 날짜보다 앞선 PUBLIC 기록은 청구 8만·지급 7만(단위 수수료 1만)을 그대로 쓰고,
+ * 직속 최종입금도 지급액 그대로다.
+ */
+export const PUBLIC_NEW_RULE_START_DATE = "2026-12-21";
+
+/** 2026-12-20까지 퍼블릭 정타임 청구 단가. 새 규칙 날짜에는 쓰지 않는다. */
+export const LEGACY_PUBLIC_HOURLY_RATE = 80000;
+
+/** 2026-12-21부터 퍼블릭 정타임 청구 단가. 반타임은 이 금액의 절반이다. */
+export const PUBLIC_HOURLY_RATE = 90000;
+
+/** 퍼블릭 단위 수수료. 반타임도 기존처럼 1단위로 센다. */
+export const PUBLIC_UNIT_COMMISSION = 10000;
+
+/** 2026-12-21부터 직속 퍼블릭 출근비. 하루에 한 번만 뺀다. */
+export const PUBLIC_ATTENDANCE_FEE = 20000;
+
+/** 2026-12-21부터 퍼블릭 운영비. 직속·위탁 모두 0원이다. */
+export const PUBLIC_OPERATING_FEE = 0;
+
+/** 직속 하퍼 출근비. 날짜와 관계없이 지급액에서 뺀다. */
+export const HOPPER_DIRECT_ATTENDANCE_FEE = 20000;
+
+/** 위탁 최종입금에서 수금액 기준으로 빼는 기존 금액. */
+export const DELEGATED_OFFICE_DEDUCTION = 30000;
 
 export const TABLE_FULL_TIME_PRICE = 60000;
 export const TABLE_HALF_TIME_PRICE = 30000;
@@ -45,7 +74,7 @@ export const TABLE_HALF_TIME_COMMISSION_BY_COUNT = [
 export const TABLE_HALF_TIME_EXTRA_STEP = 5000;
 
 const LEGACY_FULL_HOUR_COMMISSION = 10000;
-const LEGACY_PUBLIC_HOPPER_UNIT_COMMISSION = 10000;
+const LEGACY_PUBLIC_HOPPER_UNIT_COMMISSION = PUBLIC_UNIT_COMMISSION;
 
 export type DispatchPricingRecord = {
   id?: string;
@@ -105,6 +134,71 @@ export function hopperHourlyRate(date: string | undefined): number {
   return usesNewHopperPricing(date, "HOPPER")
     ? HOPPER_HOURLY_RATE
     : LEGACY_HOPPER_HOURLY_RATE;
+}
+
+export function usesNewPublicPricing(
+  date: string | undefined,
+  systemType: SystemType | undefined,
+): boolean {
+  return (
+    systemType === "PUBLIC" &&
+    typeof date === "string" &&
+    date >= PUBLIC_NEW_RULE_START_DATE
+  );
+}
+
+/** 퍼블릭 청구 단가. 반타임(0.5T)은 별도 상수가 아니라 이 단가에 시간을 곱한다. */
+export function publicHourlyRate(date: string | undefined): number {
+  return usesNewPublicPricing(date, "PUBLIC")
+    ? PUBLIC_HOURLY_RATE
+    : LEGACY_PUBLIC_HOURLY_RATE;
+}
+
+export type SettlementStaffKind = "HOPPER" | "PUBLIC" | "COFFEE";
+
+/**
+ * 정산 최종입금금액.
+ * 직속 하퍼는 지급액 − 출근비 2만.
+ * 직속 퍼블릭은 2026-12-21부터 지급액 − 출근비 2만 − 운영비 0원이고, 그 전은 지급액 그대로다.
+ * 직속 커피는 지급액 그대로다.
+ * 위탁은 수금액 − 3만 + 팁이고, 퍼블릭은 2026-12-21부터 운영비 0원을 더 빼지 않는다.
+ */
+export function calculateExpectedDeposit(input: {
+  date: string | undefined;
+  isDirect: boolean;
+  staffType: SettlementStaffKind;
+  totalStaffPayment: number;
+  totalCollection: number;
+  totalTip: number;
+}): number {
+  const {
+    date,
+    isDirect,
+    staffType,
+    totalStaffPayment,
+    totalCollection,
+    totalTip,
+  } = input;
+
+  if (isDirect) {
+    if (!(totalStaffPayment > 0)) return 0;
+    if (staffType === "HOPPER") {
+      return totalStaffPayment - HOPPER_DIRECT_ATTENDANCE_FEE;
+    }
+    if (usesNewPublicPricing(date, staffType === "PUBLIC" ? "PUBLIC" : undefined)) {
+      return totalStaffPayment - PUBLIC_ATTENDANCE_FEE - PUBLIC_OPERATING_FEE;
+    }
+    return totalStaffPayment;
+  }
+
+  if (!(totalCollection > 0)) return 0;
+  const publicOperatingFee = usesNewPublicPricing(
+    date,
+    staffType === "PUBLIC" ? "PUBLIC" : undefined,
+  )
+    ? PUBLIC_OPERATING_FEE
+    : 0;
+  return totalCollection - DELEGATED_OFFICE_DEDUCTION - publicOperatingFee + totalTip;
 }
 
 export function tableFullTimeCommission(fullCount: number): number {
@@ -317,7 +411,9 @@ export function calculateLegacyDispatchMoney(
     const rate =
       data.systemType === "HOPPER"
         ? hopperHourlyRate(data.date)
-        : SYSTEM_RATES[data.systemType];
+        : data.systemType === "PUBLIC"
+          ? publicHourlyRate(data.date)
+          : SYSTEM_RATES[data.systemType];
     totalAmount = duration.effectiveHours * rate;
     commission = duration.currentRecordUnits * LEGACY_PUBLIC_HOPPER_UNIT_COMMISSION;
   }
