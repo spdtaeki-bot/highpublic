@@ -101,6 +101,8 @@ import {
   subscribeToUnpaidStaffDispatches,
   fetchPaidStaffDispatches,
   deleteDispatch,
+  undoStaffAction,
+  FIXED_UID,
   addBouncedRecord,
   deleteBouncedRecord,
   subscribeToBouncedRecords,
@@ -150,6 +152,23 @@ import {
   type VoiceDecision,
   type VoiceRosterPerson,
 } from "./lib/voiceCommand";
+import {
+  dispatchDocId,
+  dropReflectedOps,
+  isOngoingRecord,
+  overlayOff,
+  overlayRecords,
+  toMillis,
+  type PendingOp,
+} from "./lib/pendingActions";
+import {
+  captureGuard,
+  isUndoPhrase,
+  summarizeNames,
+  type UndoItem,
+} from "./lib/undoAction";
+import { createSaveQueue, withTimeout } from "./lib/saveQueue";
+import { UndoToast, type UndoToastState } from "./components/UndoToast";
 import { findDuplicateCollect } from "./lib/duplicateCollect";
 import { recentEstablishments } from "./lib/recentEstablishments";
 import { focusWithoutKeyboard, isTouchDevice } from "./lib/touch";
@@ -285,6 +304,25 @@ const getErrorMessage = (
     return typeof error === "string" ? error : defaultMessage;
   }
 };
+
+/** 되돌리기 버튼과 "방금 거 취소"가 가리키는 마지막 동작 */
+interface LastAction {
+  id: number;
+  at: number;
+  date: string;
+  names: string[];
+  opKeys: string[];
+  /** 저장이 끝나면 되돌릴 내용으로 풀린다. 저장에 실패한 사람은 빠진다. */
+  saving: Promise<UndoItem[]>;
+}
+
+/** 말로 되돌릴 수 있는 시간. 화면 버튼보다 길게 둔다. */
+const VOICE_UNDO_WINDOW_MS = 30000;
+
+interface ActionResult {
+  saved: string[];
+  failed: string[];
+}
 
 type DailyRecordCollectionState = {
   state: "paid" | "partial" | "unpaid";
@@ -499,7 +537,8 @@ export default function App() {
     [staff],
   );
 
-  const records = useMemo(() => {
+  /** 저장된 기록. 금액이 나오는 화면은 모두 이것만 쓴다. */
+  const savedRecords = useMemo(() => {
     return _records
       .map((r) => {
         const currentName = staffRenameMap.get(r.staffName?.trim());
@@ -539,9 +578,12 @@ export default function App() {
     { id: string; name: string }[]
   >([]);
   const [workingStaffIds, setWorkingStaffIds] = useState<string[]>([]);
-  const [offStaffIds, setOffStaffIds] = useState<string[]>([]);
+  const [savedOffStaffIds, setOffStaffIds] = useState<string[]>([]);
   const [checkInTimes, setCheckInTimes] = useState<Record<string, any>>({});
-  const [offTimes, setOffTimes] = useState<Record<string, any>>({});
+  const [savedOffTimes, setOffTimes] = useState<Record<string, any>>({});
+  const [recordsDate, setRecordsDate] = useState("");
+  const [attendanceDate, setAttendanceDate] = useState("");
+  const [pendingOps, setPendingOps] = useState<PendingOp[]>([]);
   const [weeklyAttendanceData, setWeeklyAttendanceData] = useState<
     Array<{ date: string; staffIds: string[]; checkInTimes?: Record<string, any> }>
   >([]);
@@ -589,7 +631,33 @@ export default function App() {
     }
     return format(now, "yyyy-MM-dd");
   });
+  /** 저장 중인 진행, 종료, 튕김을 먼저 보여 주는 기록. 상태 표시에만 쓰고 금액에는 쓰지 않는다. */
+  const records = useMemo(
+    () => overlayRecords(selectedDate, savedRecords, pendingOps),
+    [selectedDate, savedRecords, pendingOps],
+  );
+  const { offStaffIds, offTimes } = useMemo(
+    () => overlayOff(selectedDate, savedOffStaffIds, savedOffTimes, pendingOps),
+    [selectedDate, savedOffStaffIds, savedOffTimes, pendingOps],
+  );
+  useEffect(() => {
+    setPendingOps((current) =>
+      dropReflectedOps(current, {
+        recordsDate,
+        records: _records,
+        offDate: attendanceDate,
+        offStaffIds: savedOffStaffIds,
+      }),
+    );
+  }, [_records, recordsDate, savedOffStaffIds, attendanceDate]);
+
   const choiceWriteLockRef = useRef(new Set<string>());
+  const [queueSave] = useState(() => createSaveQueue(() => navigator.onLine === false));
+  const actionSeqRef = useRef(0);
+  const finishingIdsRef = useRef(new Set<string>());
+  const progressedAtRef = useRef(new Map<string, number>());
+  const lastActionRef = useRef<LastAction | null>(null);
+  const [undoToast, setUndoToast] = useState<UndoToastState | null>(null);
   const voicePendingRef = useRef<
     | { kind: "confirm"; decision: Extract<VoiceDecision, { ok: true }>; reasked?: boolean }
     | { kind: "pick"; clarify: NameClarification; reasked?: boolean }
@@ -1284,64 +1352,215 @@ export default function App() {
     setIsFormOpen(true);
   };
 
-  const handleToggleOffMultiple = async (staffNames: string[]) => {
+  const nextOpKey = () => `op-${++actionSeqRef.current}`;
+
+  const dropOps = (keys: string[]) => {
+    const targets = new Set(keys);
+    setPendingOps((current) => current.filter((op) => !targets.has(op.key)));
+  };
+
+  /** 저장은 됐는데 화면 자료가 늦게 오는 동안만 표시를 유지한다. */
+  const releaseOpsLater = (keys: string[]) => {
+    window.setTimeout(() => dropOps(keys), 5000);
+  };
+
+  /** 한 사람씩 따로 저장한다. 한 명이 실패해도 나머지는 그대로 저장된다. */
+  const saveEach = async <T,>(
+    names: string[],
+    save: (name: string) => Promise<T>,
+  ): Promise<{ saved: Map<string, T>; failed: Map<string, unknown> }> => {
+    const results = await Promise.allSettled(
+      names.map((name) => queueSave([name], () => save(name))),
+    );
+    const saved = new Map<string, T>();
+    const failed = new Map<string, unknown>();
+    results.forEach((result, index) => {
+      if (result.status === "fulfilled") saved.set(names[index], result.value);
+      else failed.set(names[index], result.reason);
+    });
+    return { saved, failed };
+  };
+
+  const alertRolledBack = (action: string, failed: Map<string, unknown>) => {
+    if (failed.size === 0) return;
+    const [reason] = failed.values();
+    console.error(`${action} 저장 오류:`, reason);
+    setAlertConfig({
+      message: `${Array.from(failed.keys()).join(", ")} ${action} 저장하지 못해 원래대로 되돌렸습니다.\n${getErrorMessage(reason, "연결 상태를 확인하고 다시 눌러 주세요.")}`,
+    });
+  };
+
+  const clearLastAction = () => {
+    lastActionRef.current = null;
+    setUndoToast(null);
+  };
+
+  const offerUndo = (
+    names: string[],
+    status: string,
+    opKeys: string[],
+    saving: Promise<UndoItem[]>,
+  ) => {
+    const action: LastAction = {
+      id: ++actionSeqRef.current,
+      at: Date.now(),
+      date: selectedDate,
+      names,
+      opKeys,
+      saving,
+    };
+    lastActionRef.current = action;
+    setUndoToast({ id: action.id, text: `${summarizeNames(names)} ${status}`, phase: "offer" });
+    void saving.then((items) => {
+      if (lastActionRef.current !== action) return;
+      if (items.length === 0) {
+        clearLastAction();
+        return;
+      }
+      if (items.length === names.length) return;
+      action.names = items.map((item) => item.name);
+      setUndoToast((current) =>
+        current?.id === action.id
+          ? { ...current, text: `${summarizeNames(action.names)} ${status}` }
+          : current,
+      );
+    });
+  };
+
+  useEffect(() => clearLastAction, [selectedDate]);
+  useEffect(() => {
+    if (isFormOpen || editingRecord) clearLastAction();
+  }, [isFormOpen, editingRecord]);
+
+  /** 마지막 동작을 되돌리고 결과 문장을 돌려준다. */
+  const undoLastAction = async (): Promise<string> => {
+    const action = lastActionRef.current;
+    if (!action) return "되돌릴 작업이 없습니다";
+    const showPhase = (phase: UndoToastState["phase"], text?: string) =>
+      setUndoToast((current) => ({
+        id: action.id,
+        text: text ?? (current?.id === action.id ? current.text : summarizeNames(action.names)),
+        phase,
+      }));
+    showPhase("busy");
+    const items = await withTimeout(action.saving, 10000);
+    if (!items) {
+      showPhase("offer");
+      const message = "아직 저장이 끝나지 않아 되돌리지 못했습니다. 연결을 확인하고 다시 눌러 주세요";
+      setAlertConfig({ message });
+      return message;
+    }
+    if (items.length === 0) return "저장되지 않아 되돌릴 것이 없습니다";
+    if (lastActionRef.current === action) lastActionRef.current = null;
+    const result = await queueSave(action.names, () =>
+      undoStaffAction({ date: action.date, items }),
+    );
+    if (result.blocked.every((entry) => entry.retry) && result.undone.length === 0) {
+      if (!lastActionRef.current) {
+        lastActionRef.current = action;
+        showPhase("offer");
+      }
+      const message = "연결 문제로 되돌리지 못했습니다. 잠시 후 다시 눌러 주세요";
+      setAlertConfig({ message });
+      return message;
+    }
+    if (result.undone.length > 0) dropOps(action.opKeys);
+    const done = result.undone.length > 0 ? `${summarizeNames(result.undone)} 되돌렸습니다` : "";
+    if (result.blocked.length > 0) {
+      const lines = result.blocked.map(({ name, reason }) => `${name}: ${reason}`);
+      setAlertConfig({ message: `되돌리지 못했습니다.\n${lines.join("\n")}` });
+    }
+    if (done) showPhase("done", done);
+    else setUndoToast((current) => (current?.id === action.id ? null : current));
+    return [
+      done,
+      ...result.blocked.map(({ name, reason }) => `${name} 되돌리지 못했습니다. ${reason}`),
+    ]
+      .filter(Boolean)
+      .join(". ");
+  };
+
+  const handleToggleOffMultiple = async (staffNames: string[]): Promise<ActionResult> => {
+    const targets = staff.filter(
+      (s) =>
+        s.id &&
+        staffNames.includes(s.name) &&
+        workingStaffIds.includes(s.id) &&
+        !offStaffIds.includes(s.id),
+    );
+    if (targets.length === 0) return { saved: [], failed: [] };
+    const names = targets.map((s) => s.name);
+    const ids = targets.map((s) => s.id!);
+    const now = Timestamp.now();
+    const dateAtAction = selectedDate;
+    const ops = ids.map(
+      (staffId): PendingOp => ({
+        key: nextOpKey(),
+        date: dateAtAction,
+        kind: "off",
+        staffId,
+        offTime: now,
+      }),
+    );
+    const keys = ops.map((op) => op.key);
+    setPendingOps((current) => [...current, ...ops]);
+
+    // 이번에 퇴근한 사람만 보낸다. 화면에 있던 다른 사람의 상태를 다시 쓰지 않는다.
+    const saving = queueSave(names, () =>
+      updateAttendance(dateAtAction, [], ids, Object.fromEntries(ids.map((id) => [id, now]))),
+    );
+    offerUndo(
+      names,
+      "퇴근함",
+      keys,
+      saving.then(
+        () =>
+          targets.map((s) => ({
+            kind: "off" as const,
+            name: s.name,
+            staffId: s.id!,
+            offMs: now.toMillis(),
+          })),
+        () => [],
+      ),
+    );
     try {
-      const targetStaff = staff.filter(
-        (s) => s.id && staffNames.includes(s.name) && workingStaffIds.includes(s.id),
-      );
-      if (targetStaff.length === 0) return;
-
-      const targetIds = targetStaff.map((s) => s.id!);
-      const newOffIds = Array.from(new Set([...offStaffIds, ...targetIds]));
-      const newOffTimes = { ...offTimes };
-      const now = Timestamp.now();
-      targetIds.forEach((id) => {
-        if (!offTimes[id]) {
-          newOffTimes[id] = now;
-        }
-      });
-
-      await updateAttendance(
-        selectedDate,
-        workingStaffIds,
-        newOffIds,
-        newOffTimes,
-      );
-      return true;
+      await saving;
+      releaseOpsLater(keys);
+      return { saved: names, failed: [] };
     } catch (error) {
-      console.error("일괄 퇴근 처리 오류:", error);
-      setAlertConfig({ message: "일괄 퇴근 처리 중 오류가 발생했습니다." });
-      return false;
+      dropOps(keys);
+      alertRolledBack("퇴근을", new Map(names.map((name) => [name, error])));
+      return { saved: [], failed: names };
     }
   };
 
-  const returnStaffFromOff = async (staffNames: string[]) => {
+  const returnStaffFromOff = async (staffNames: string[]): Promise<ActionResult> => {
+    const targets = staff.filter(
+      (s) => s.id && staffNames.includes(s.name) && offStaffIds.includes(s.id),
+    );
+    if (targets.length === 0) return { saved: [], failed: [] };
+    clearLastAction();
+    const names = targets.map((s) => s.name);
+    const ids = targets.map((s) => s.id!);
+    const dateAtAction = selectedDate;
+    const ops = ids.map(
+      (staffId): PendingOp => ({ key: nextOpKey(), date: dateAtAction, kind: "return", staffId }),
+    );
+    const keys = ops.map((op) => op.key);
+    setPendingOps((current) => [...current, ...ops]);
     try {
-      const targetIds = staff
-        .filter((member) => member.id && staffNames.includes(member.name) && offStaffIds.includes(member.id))
-        .map((member) => member.id!);
-      if (targetIds.length === 0) return false;
-      const targetSet = new Set(targetIds);
-      const newOffIds = offStaffIds.filter((id) => !targetSet.has(id));
-      const newOffTimes = { ...offTimes };
-      targetIds.forEach((id) => {
-        delete newOffTimes[id];
-      });
-      await updateAttendance(
-        selectedDate,
-        workingStaffIds,
-        newOffIds,
-        newOffTimes,
-        undefined,
-        undefined,
-        undefined,
-        { removeOffStaffIds: targetIds },
+      await queueSave(names, () =>
+        updateAttendance(dateAtAction, [], [], {}, undefined, undefined, undefined, {
+          removeOffStaffIds: ids,
+        }),
       );
-      return true;
+      releaseOpsLater(keys);
+      return { saved: names, failed: [] };
     } catch (error) {
-      console.error("복귀 처리 오류:", error);
-      setAlertConfig({ message: "복귀 처리 중 오류가 발생했습니다." });
-      return false;
+      dropOps(keys);
+      alertRolledBack("복귀를", new Map(names.map((name) => [name, error])));
+      return { saved: [], failed: names };
     }
   };
 
@@ -1501,22 +1720,36 @@ export default function App() {
   ) => {
     const previous = rawActiveChoices;
     setRawActiveChoices((current) => apply(current));
-    return () => {
+    return (failedKeys: string[] = keys) => {
       if (selectedDateRef.current !== dateAtAction) return;
-      setRawActiveChoices((current) => restoreChoiceKeys(current, previous, keys));
+      setRawActiveChoices((current) => restoreChoiceKeys(current, previous, failedKeys));
     };
   };
 
+  /** 저장된 사람과 실패한 사람을 돌려준다. 한 명도 저장하지 못하면 던진다. */
   const commitChoiceAction = (
     mode: "PROGRESS" | "BOUNCE",
     staffNames: string[],
     establishmentName: string,
     timeStr: string,
-  ): Promise<void> => {
+  ): Promise<ActionResult> => {
     const dateAtAction = selectedDate;
     if (!acquireChoiceLock(staffNames)) {
       throw new Error(CHOICE_ACTION_BUSY_MESSAGE);
     }
+    const choiceOf = (name: string) =>
+      activeChoices[name] ? { choice: { key: name, value: activeChoices[name] } } : {};
+    const clearSavedChoices = async (names: string[]) => {
+      if (names.length === 0) return;
+      try {
+        await removeActiveChoicesMultiple(dateAtAction, names);
+      } catch (error) {
+        console.error("초이스 정리 오류:", error);
+        setAlertConfig({
+          message: `${names.join(", ")} 기록은 저장됐지만 초이스 표시를 지우지 못했습니다. 초이스가 다시 보이면 '초이스 취소'를 눌러 주세요.`,
+        });
+      }
+    };
 
     if (mode === "PROGRESS") {
       const [h, m] = timeStr.split(":").map(Number);
@@ -1539,50 +1772,99 @@ export default function App() {
       }
       if (clockedStaffNames.length === 0) {
         releaseChoiceLock(staffNames);
-        return Promise.resolve();
+        return Promise.resolve({ saved: [], failed: [] });
       }
 
+      const payloads = new Map(
+        clockedStaffNames.map((staffName) => {
+          const s = staff.find((st) => st.name === staffName);
+          const systemType: SystemType = s
+            ? s.type === "COFFEE"
+              ? "TABLE"
+              : s.type === "PUBLIC"
+                ? "PUBLIC"
+                : "HOPPER"
+            : "HOPPER";
+          return [
+            staffName,
+            {
+              staffName,
+              establishmentName,
+              systemType,
+              startTime: start,
+              endTime: start, // ongoing dispatch
+              paymentMethod: "UNPAID" as const,
+              isBanti: s?.isBanti || false,
+              isNoBanti: s?.isNoBanti || false,
+              tip: s?.defaultTip || 0,
+              date: dateAtAction,
+              wasUnpaid: true,
+            },
+          ] as const;
+        }),
+      );
+      const startStamp = Timestamp.fromDate(start);
+      const opKeys = new Map<string, string>();
+      const ops = clockedStaffNames.map((name): PendingOp => {
+        const key = nextOpKey();
+        opKeys.set(name, key);
+        return {
+          key,
+          date: dateAtAction,
+          kind: "start",
+          record: {
+            ...payloads.get(name)!,
+            id: dispatchDocId(FIXED_UID, dateAtAction, name, start, start),
+            uid: FIXED_UID,
+            startTime: startStamp,
+            endTime: startStamp,
+            createdAt: startStamp,
+            durationHours: 0,
+            totalAmount: 0,
+            commission: 0,
+            staffPayment: 0,
+          },
+        };
+      });
+      setPendingOps((current) => [...current, ...ops]);
+      const pressedAt = Date.now();
+      clockedStaffNames.forEach((name) => progressedAtRef.current.set(name, pressedAt));
       const rollback = beginChoiceEdit(staffNames, dateAtAction, (current) =>
         applyChoiceRemoval(current, staffNames),
       );
+
+      const saving = (async () => {
+        const { saved, failed } = await saveEach(clockedStaffNames, (name) =>
+          addDispatch(payloads.get(name)!),
+        );
+        const failedNames = Array.from(failed.keys());
+        dropOps(failedNames.map((name) => opKeys.get(name)!));
+        rollback(failedNames);
+        await clearSavedChoices([...saved.keys(), ...skippedStaffNames]);
+        releaseOpsLater(Array.from(saved.keys(), (name) => opKeys.get(name)!));
+        return { saved, failed };
+      })();
+      offerUndo(
+        clockedStaffNames,
+        "진행됨",
+        Array.from(opKeys.values()),
+        saving.then(({ saved }) =>
+          Array.from(saved, ([name, recordId]) => ({
+            kind: "progress" as const,
+            name,
+            recordId: recordId || dispatchDocId(FIXED_UID, dateAtAction, name, start, start),
+            startMs: start.getTime(),
+            guard: captureGuard(payloads.get(name)!),
+            ...choiceOf(name),
+          })),
+        ),
+      );
       return (async () => {
         try {
-          const addPromises: Promise<any>[] = [];
-          for (const staffName of clockedStaffNames) {
-            const s = staff.find((st) => st.name === staffName);
-            const systemType: SystemType = s
-              ? s.type === "COFFEE"
-                ? "TABLE"
-                : s.type === "PUBLIC"
-                  ? "PUBLIC"
-                  : "HOPPER"
-              : "HOPPER";
-
-            addPromises.push(
-              addDispatch({
-                staffName,
-                establishmentName,
-                systemType,
-                startTime: start,
-                endTime: start, // ongoing dispatch
-                paymentMethod: "UNPAID",
-                isBanti: s?.isBanti || false,
-                isNoBanti: s?.isNoBanti || false,
-                tip: s?.defaultTip || 0,
-                date: dateAtAction,
-                wasUnpaid: true,
-              }),
-            );
-          }
-          await Promise.all(addPromises);
-          await removeActiveChoicesMultiple(dateAtAction, staffNames);
-        } catch (error) {
-          console.error("진행 처리 오류:", error);
-          rollback();
-          setAlertConfig({
-            message: "초이스 진행 처리 중 오류가 발생했습니다.",
-          });
-          throw error;
+          const { saved, failed } = await saving;
+          alertRolledBack("진행을", failed);
+          if (saved.size === 0) throw Array.from(failed.values())[0];
+          return { saved: Array.from(saved.keys()), failed: Array.from(failed.keys()) };
         } finally {
           releaseChoiceLock(staffNames);
         }
@@ -1592,28 +1874,44 @@ export default function App() {
     const rollback = beginChoiceEdit(staffNames, dateAtAction, (current) =>
       applyChoiceRemoval(current, staffNames),
     );
+    const saving = (async () => {
+      const { saved, failed } = await saveEach(staffNames, (staffName) =>
+        addBouncedRecord({
+          staffName,
+          establishmentName,
+          time: timeStr,
+          date: dateAtAction,
+        }),
+      );
+      rollback(Array.from(failed.keys()));
+      await clearSavedChoices(Array.from(saved.keys()));
+      return { saved, failed };
+    })();
+    offerUndo(
+      staffNames,
+      "튕김 처리됨",
+      [],
+      saving.then(({ saved }) =>
+        Array.from(saved).flatMap(([name, bounceId]) =>
+          bounceId
+            ? [{
+                kind: "bounce" as const,
+                name,
+                bounceId,
+                establishmentName,
+                time: timeStr,
+                ...choiceOf(name),
+              }]
+            : [],
+        ),
+      ),
+    );
     return (async () => {
       try {
-        const bouncePromises: Promise<any>[] = [];
-        for (const staffName of staffNames) {
-          bouncePromises.push(
-            addBouncedRecord({
-              staffName,
-              establishmentName,
-              time: timeStr,
-              date: dateAtAction,
-            }),
-          );
-        }
-        await Promise.all(bouncePromises);
-        await removeActiveChoicesMultiple(dateAtAction, staffNames);
-      } catch (error) {
-        console.error("튕김 처리 오류:", error);
-        rollback();
-        setAlertConfig({
-          message: "초이스 튕김 처리 중 오류가 발생했습니다.",
-        });
-        throw error;
+        const { saved, failed } = await saving;
+        alertRolledBack("튕김을", failed);
+        if (saved.size === 0) throw Array.from(failed.values())[0];
+        return { saved: Array.from(saved.keys()), failed: Array.from(failed.keys()) };
       } finally {
         releaseChoiceLock(staffNames);
       }
@@ -1636,41 +1934,68 @@ export default function App() {
     time: string,
     staffWithOngoing: { staffName: string; record: DispatchRecord }[],
     staffWithoutOngoing: string[],
-  ) => {
-    const promises: Promise<any>[] = [];
+  ): Promise<ActionResult> => {
+    const dateAtAction = selectedDate;
+    // 진행 중이던 사람은 그 기록의 가게와 시작 시각으로 튕김을 남기고 기록을 지운다.
+    const ongoingByName = new Map(
+      staffWithOngoing.map(({ staffName, record }) => [staffName, record]),
+    );
+    const names = [...ongoingByName.keys(), ...staffWithoutOngoing];
+    if (names.length === 0) return { saved: [], failed: [] };
+    const bounceOf = (name: string) => {
+      const record = ongoingByName.get(name);
+      return {
+        staffName: name,
+        establishmentName: record?.establishmentName || establishmentName,
+        time: record ? format(new Date(toMillis(record.startTime)), "HH:mm") : time,
+        date: dateAtAction,
+      };
+    };
+    const opKeys = new Map<string, string>();
+    const ops = Array.from(ongoingByName).flatMap(([name, record]): PendingOp[] => {
+      if (!record.id) return [];
+      const key = nextOpKey();
+      opKeys.set(name, key);
+      return [{ key, date: dateAtAction, kind: "remove", recordId: record.id }];
+    });
+    setPendingOps((current) => [...current, ...ops]);
 
-    // 1. Staff with ongoing dispatch: Use their existing ongoing dispatch establishment & start time, delete dispatch
-    for (const item of staffWithOngoing) {
-      const recStart = item.record.startTime.toDate
-        ? item.record.startTime.toDate()
-        : new Date(item.record.startTime);
-      const timeStr = format(recStart, "HH:mm");
-      promises.push(
-        addBouncedRecord({
-          staffName: item.staffName,
-          establishmentName: item.record.establishmentName || establishmentName,
-          time: timeStr,
-          date: selectedDate,
+    const saving = (async () => {
+      const outcome = await saveEach(names, async (name) => {
+        const bounceId = await addBouncedRecord(bounceOf(name));
+        const recordId = ongoingByName.get(name)?.id;
+        if (!recordId) return { bounceId, removed: undefined };
+        try {
+          const data = await deleteDispatch(recordId);
+          return { bounceId, removed: data ? { id: recordId, data } : undefined };
+        } catch (error) {
+          // 진행 기록이 남아 있는데 튕김까지 남으면 두 번 집계된다.
+          if (bounceId) await deleteBouncedRecord(bounceId).catch(() => {});
+          throw error;
+        }
+      });
+      const keysOf = (list: Iterable<string>) =>
+        Array.from(list).flatMap((name) => opKeys.get(name) ?? []);
+      dropOps(keysOf(outcome.failed.keys()));
+      releaseOpsLater(keysOf(outcome.saved.keys()));
+      return outcome;
+    })();
+    offerUndo(
+      names,
+      "튕김 처리됨",
+      Array.from(opKeys.values()),
+      saving.then(({ saved }) =>
+        Array.from(saved).flatMap(([name, { bounceId, removed }]) => {
+          const { establishmentName: est, time: bouncedAt } = bounceOf(name);
+          return bounceId
+            ? [{ kind: "bounce" as const, name, bounceId, establishmentName: est, time: bouncedAt, removed }]
+            : [];
         }),
-      );
-      if (item.record.id) {
-        promises.push(deleteDispatch(item.record.id));
-      }
-    }
-
-    // 2. Staff without ongoing dispatch: Use entered establishmentName and time
-    for (const staffName of staffWithoutOngoing) {
-      promises.push(
-        addBouncedRecord({
-          staffName,
-          establishmentName,
-          time,
-          date: selectedDate,
-        }),
-      );
-    }
-
-    await Promise.all(promises);
+      ),
+    );
+    const { saved, failed } = await saving;
+    alertRolledBack("튕김을", failed);
+    return { saved: Array.from(saved.keys()), failed: Array.from(failed.keys()) };
   };
 
   const handleConfirmBounceModal = async (
@@ -1679,7 +2004,7 @@ export default function App() {
   ) => {
     if (!bounceModalConfig) return;
     const { staffWithOngoing, staffWithoutOngoing } = bounceModalConfig;
-    await saveBounceRecords(
+    void saveBounceRecords(
       establishmentName,
       time,
       staffWithOngoing,
@@ -1703,6 +2028,7 @@ export default function App() {
       throw new Error(CHOICE_ACTION_BUSY_MESSAGE);
     }
     const dateAtAction = selectedDate;
+    clearLastAction();
     const nextChoice: ActiveChoice = {
       establishmentName,
       choiceTime,
@@ -1802,16 +2128,12 @@ export default function App() {
   }, [staff, workingStaffIds, offStaffIds, activeChoices, records, selectedDate]);
 
   const findOngoingDispatch = (staffName: string) =>
-    records.find((record) => {
-      if (record.staffName !== staffName || record.date !== selectedDate) return false;
-      const start = record.startTime.toDate
-        ? record.startTime.toDate()
-        : new Date(record.startTime);
-      const end = record.endTime.toDate
-        ? record.endTime.toDate()
-        : new Date(record.endTime);
-      return start.getTime() === end.getTime();
-    });
+    records.find(
+      (record) =>
+        record.staffName === staffName &&
+        record.date === selectedDate &&
+        isOngoingRecord(record),
+    );
 
   const replyVoice = async (message: string, listenAgain = false) => {
     await speakKorean(message);
@@ -1830,6 +2152,7 @@ export default function App() {
     }
     const now = decision.time || format(new Date(), "HH:mm");
     const names = decision.staffNames;
+    let failed: string[] = [];
     if (names.some((name) => choiceWriteLockRef.current.has(name))) {
       return replyVoice("이전 요청을 처리하는 중입니다. 다시 말해 주세요");
     }
@@ -1844,26 +2167,30 @@ export default function App() {
         if (absent.length > 0) {
           return replyVoice(`${absent.join(", ")}은(는) 출근 등록이 되어 있지 않아 진행할 수 없습니다`);
         }
-        await commitChoiceAction("PROGRESS", names, decision.establishmentName, now);
+        ({ failed } = await commitChoiceAction("PROGRESS", names, decision.establishmentName, now));
       } else if (decision.action === "progress-direct") {
         const absent = names.filter((name) => !isStaffClockedIn(name));
         if (absent.length > 0) {
           return replyVoice(`${absent.join(", ")}은(는) 출근 등록이 되어 있지 않아 진행할 수 없습니다`);
         }
         await commitChoice(names, decision.establishmentName, now);
-        try {
-          await commitChoiceAction("PROGRESS", names, decision.establishmentName, now);
-        } catch (error) {
-          setRawActiveChoices((current) => applyChoiceRemoval(current, names));
+        const removeTemporaryChoices = async (targets: string[]) => {
+          setRawActiveChoices((current) => applyChoiceRemoval(current, targets));
           try {
-            await removeActiveChoicesMultiple(selectedDate, names);
+            await removeActiveChoicesMultiple(selectedDate, targets);
           } catch (undoError) {
             console.error("바로 진행 되돌림 오류:", undoError);
           }
+        };
+        try {
+          ({ failed } = await commitChoiceAction("PROGRESS", names, decision.establishmentName, now));
+        } catch (error) {
+          await removeTemporaryChoices(names);
           throw error;
         }
+        if (failed.length > 0) await removeTemporaryChoices(failed);
       } else if (decision.action === "bounce-choice") {
-        await commitChoiceAction("BOUNCE", names, decision.establishmentName, now);
+        ({ failed } = await commitChoiceAction("BOUNCE", names, decision.establishmentName, now));
       } else if (decision.action === "bounce-ongoing" || decision.action === "bounce-split") {
         const ongoingNames = decision.ongoingNames || (decision.action === "bounce-ongoing" ? names : []);
         const waitingNames = decision.waitingNames || [];
@@ -1873,18 +2200,23 @@ export default function App() {
           if (!record) return replyVoice("다시 말해 주세요");
           ongoing.push({ staffName: name, record });
         }
-        await saveBounceRecords(decision.establishmentName, now, ongoing, waitingNames);
+        ({ failed } = await saveBounceRecords(decision.establishmentName, now, ongoing, waitingNames));
       } else if (decision.action === "finish") {
-        const saved = await handleFinishMultiple(names, now);
-        if (!saved) return replyVoice("저장 실패");
+        const result = await handleFinishMultiple(names, now);
+        failed = names.filter((name) => !result.saved.includes(name));
       } else if (decision.action === "off") {
-        const saved = await handleToggleOffMultiple(names);
-        if (!saved) return replyVoice("저장 실패");
+        const result = await handleToggleOffMultiple(names);
+        failed = names.filter((name) => !result.saved.includes(name));
       } else if (decision.action === "return") {
-        const saved = await returnStaffFromOff(names);
-        if (!saved) return replyVoice("저장 실패");
+        const result = await returnStaffFromOff(names);
+        failed = names.filter((name) => !result.saved.includes(name));
       } else {
-        await saveBounceRecords(decision.establishmentName, now, [], names);
+        ({ failed } = await saveBounceRecords(decision.establishmentName, now, [], names));
+      }
+      if (failed.length > 0) {
+        return replyVoice(
+          failed.length === names.length ? "저장 실패" : `${failed.join(", ")} 저장 실패. 나머지는 완료`,
+        );
       }
       return replyVoice(decision.spoken);
     } catch (error) {
@@ -1907,6 +2239,14 @@ export default function App() {
     };
     const pending = voicePendingRef.current;
     let heard = transcripts;
+    // 확인 질문 중의 "취소"는 그 질문에 대한 대답이므로 되돌리기로 보지 않는다.
+    if (!pending && transcripts.some(isUndoPhrase)) {
+      const last = lastActionRef.current;
+      if (!last || Date.now() - last.at > VOICE_UNDO_WINDOW_MS) {
+        return replyVoice("되돌릴 작업이 없습니다");
+      }
+      return replyVoice(await undoLastAction());
+    }
     if (pending) {
       const prompt = pending.kind === "confirm" ? pending.decision.question : pending.clarify.question;
       const usable = transcripts.filter((text) => !isSpokenEcho(text, prompt));
@@ -2008,6 +2348,7 @@ export default function App() {
 
     const keyList = Array.from(keysToRemove);
     if (!acquireChoiceLock(keyList)) return Promise.resolve(false);
+    clearLastAction();
 
     const dateAtAction = selectedDate;
     const rollback = beginChoiceEdit(keyList, dateAtAction, (current) =>
@@ -2032,55 +2373,91 @@ export default function App() {
     void commitCancelChoice(names);
   };
 
-  const handleFinishMultiple = async (staffNames: string[], timeStr?: string) => {
-    try {
-      const getBusinessDateLocal = (dateStr: string, timeStr: string) => {
-        const [h, m] = timeStr.split(":").map(Number);
-        const baseDate = parseISO(dateStr);
-        if (h < 18) {
-          return addMinutes(baseDate, 24 * 60 + h * 60 + m);
-        }
-        return addMinutes(baseDate, h * 60 + m);
-      };
+  const handleFinishMultiple = async (
+    staffNames: string[],
+    timeStr?: string,
+  ): Promise<ActionResult> => {
+    const dateAtAction = selectedDate;
+    const endStr =
+      timeStr && /^\d{2}:\d{2}$/.test(timeStr) ? timeStr : format(new Date(), "HH:mm");
+    const [h, m] = endStr.split(":").map(Number);
+    const end = addMinutes(parseISO(dateAtAction), (h < 18 ? 24 * 60 : 0) + h * 60 + m);
 
-      const nowStr =
-        timeStr && /^\d{2}:\d{2}$/.test(timeStr) ? timeStr : format(new Date(), "HH:mm");
-      const end = getBusinessDateLocal(selectedDate, nowStr);
-      let changed = false;
-
-      const updatePromises: Promise<void>[] = [];
-
-      staffNames.forEach((name) => {
-        const ongoingRecord = records.find((r) => {
-          if (r.staffName !== name) return false;
-          if (r.date !== selectedDate) return false;
-          const rStart = r.startTime.toDate
-            ? r.startTime.toDate()
-            : new Date(r.startTime);
-          const rEnd = r.endTime.toDate
-            ? r.endTime.toDate()
-            : new Date(r.endTime);
-          return rStart.getTime() === rEnd.getTime();
-        });
-
-        if (ongoingRecord && ongoingRecord.id) {
-          updatePromises.push(
-            updateDispatch(ongoingRecord.id, {
-              endTime: end,
-            }),
-          );
-          changed = true;
-        }
+    const targets = staffNames.flatMap((name) => {
+      const record = findOngoingDispatch(name);
+      return record?.id && !finishingIdsRef.current.has(record.id)
+        ? [{ name, record, recordId: record.id, startMs: toMillis(record.startTime) }]
+        : [];
+    });
+    const early = targets.filter((target) => target.startMs >= end.getTime());
+    if (early.length > 0) {
+      const sameMinute = early.every((target) => target.startMs === end.getTime());
+      setAlertConfig({
+        message: `${early.map((target) => target.name).join(", ")}은(는) 종료하지 않았습니다. ${
+          sameMinute
+            ? `시작 시각과 종료 시각이 ${endStr}로 같습니다. 1분 뒤 다시 눌러 주세요.`
+            : `종료 시각 ${endStr}이(가) 시작 시각보다 빠릅니다. 날짜를 확인하거나 기록에서 시간을 직접 고쳐 주세요.`
+        }`,
       });
-
-      if (!changed) return false;
-      await Promise.all(updatePromises);
-      return true;
-    } catch (error) {
-      console.error("일괄 종료 처리 오류:", error);
-      setAlertConfig({ message: "일괄 종료 처리 중 오류가 발생했습니다." });
-      return false;
     }
+    const finishing = targets.filter((target) => target.startMs < end.getTime());
+    if (finishing.length === 0) return { saved: [], failed: [] };
+
+    const byName = new Map(finishing.map((target) => [target.name, target]));
+    const names = Array.from(byName.keys());
+    const opKeys = new Map(names.map((name) => [name, nextOpKey()]));
+    const endStamp = Timestamp.fromDate(end);
+    setPendingOps((current) => [
+      ...current,
+      ...finishing.map(
+        ({ name, recordId }): PendingOp => ({
+          key: opKeys.get(name)!,
+          date: dateAtAction,
+          kind: "finish",
+          recordId,
+          endTime: endStamp,
+        }),
+      ),
+    ]);
+    finishing.forEach(({ recordId }) => finishingIdsRef.current.add(recordId));
+
+    const saving = (async () => {
+      const outcome = await saveEach(names, (name) =>
+        updateDispatch(byName.get(name)!.recordId, { endTime: end }),
+      );
+      finishing.forEach(({ recordId }) => finishingIdsRef.current.delete(recordId));
+      dropOps(Array.from(outcome.failed.keys(), (name) => opKeys.get(name)!));
+      releaseOpsLater(Array.from(outcome.saved.keys(), (name) => opKeys.get(name)!));
+      return outcome;
+    })();
+    offerUndo(
+      names,
+      "종료됨",
+      Array.from(opKeys.values()),
+      saving.then(({ saved }) =>
+        Array.from(saved.keys(), (name) => {
+          const { record, recordId, startMs } = byName.get(name)!;
+          return {
+            kind: "finish" as const,
+            name,
+            recordId,
+            startMs,
+            endMs: end.getTime(),
+            guard: captureGuard(record),
+            hadChoice: Boolean(activeChoices[name]),
+          };
+        }),
+      ),
+    );
+    const { saved, failed } = await saving;
+    alertRolledBack("종료를", failed);
+    return { saved: Array.from(saved.keys()), failed: Array.from(failed.keys()) };
+  };
+
+  /** 카드의 종료 버튼. 진행을 두 번 누른 손가락이 바로 종료까지 누르는 것을 막는다. */
+  const handleFinishFromCard = (staffName: string) => {
+    if (Date.now() - (progressedAtRef.current.get(staffName) ?? 0) < 1500) return;
+    void handleFinishMultiple([staffName]);
   };
 
   const handleGroupCapture = async (groupTitle: string, staffNames: string[]) => {
@@ -2292,8 +2669,8 @@ export default function App() {
   } = useMultiSelect(
     handleAddRecordForStaff,
     (name, isOff) => handleFocusStaffRecord(name),
-    (names) => handleFinishMultiple(names).then(() => undefined),
-    (names) => handleToggleOffMultiple(names).then(() => undefined),
+    (names) => void handleFinishMultiple(names),
+    (names) => void handleToggleOffMultiple(names),
     handleBounceMultiple,
     handleChoiceMultiple,
     handleProgressMultiple,
@@ -2365,6 +2742,7 @@ export default function App() {
           deferWhileCollectTyping("records", () => {
             startTransition(() => {
               setRecords(data);
+              setRecordsDate(selectedDate);
               setLoading(false);
               setInitErrorKind(null);
               setInitError(null);
@@ -2383,6 +2761,7 @@ export default function App() {
             startTransition(() => {
               setWorkingStaffIds(data.staffIds);
               setOffStaffIds(data.offStaffIds);
+              setAttendanceDate(selectedDate);
               setCheckInTimes(data.checkInTimes || {});
               setOffTimes(data.offTimes || {});
               setRawManualDailyProfits(data.manualDailyProfits || {});
@@ -2556,27 +2935,27 @@ export default function App() {
   }, [isPageVisible]);
 
   const dailyCollectionSummary = useMemo(
-    () => calculateDailyCollectionSummary(records),
-    [records],
+    () => calculateDailyCollectionSummary(savedRecords),
+    [savedRecords],
   );
 
   const stats = useMemo(() => {
-    const totalRevenue = records.reduce((sum, r) => sum + r.totalAmount, 0);
+    const totalRevenue = savedRecords.reduce((sum, r) => sum + r.totalAmount, 0);
     const todayUnpaidAmount = dailyCollectionSummary.unpaidAmount;
     const todayCashAmount = dailyCollectionSummary.cashAmount;
     const todayTransferAmount = dailyCollectionSummary.transferAmount;
-    const totalStaffPayment = records.reduce(
+    const totalStaffPayment = savedRecords.reduce(
       (sum, r) => sum + r.staffPayment,
       0,
     );
-    const totalTip = records.reduce((sum, r) => sum + (r.tip || 0), 0);
-    const paidStaffAmount = records
+    const totalTip = savedRecords.reduce((sum, r) => sum + (r.tip || 0), 0);
+    const paidStaffAmount = savedRecords
       .filter((r) => r.isStaffPaid)
       .reduce((sum, r) => sum + r.staffPayment, 0);
 
     // Calculate total commission considering manual profits
     const staffCommissions: Record<string, number> = {};
-    records.forEach((r) => {
+    savedRecords.forEach((r) => {
       staffCommissions[r.staffName] =
         (staffCommissions[r.staffName] || 0) + r.commission;
     });
@@ -2603,7 +2982,7 @@ export default function App() {
     allUnpaidRecords.forEach((r) => {
       if (r.id) combinedMap.set(r.id, { ...r, wasUnpaid: true });
     });
-    records.forEach((r) => {
+    savedRecords.forEach((r) => {
       if (r.id) {
         const existing = combinedMap.get(r.id);
         if (existing) {
@@ -2643,7 +3022,7 @@ export default function App() {
       }
     });
 
-    const todayUnpaidStaffAmount = records
+    const todayUnpaidStaffAmount = savedRecords
       .filter((r) => !r.isStaffPaid)
       .reduce((sum, r) => sum + r.staffPayment, 0);
 
@@ -2667,27 +3046,27 @@ export default function App() {
       todayUnpaidStaffAmount,
       globalUnpaidStaffAmount,
       pastUnpaidStaffAmount,
-      tableUnits: records
+      tableUnits: savedRecords
         .filter((r) => r.systemType === "TABLE")
         .reduce((sum, r) => sum + Math.floor(r.durationHours), 0),
-      tableBanti: records.filter(
+      tableBanti: savedRecords.filter(
         (r) => r.systemType === "TABLE" && r.durationHours % 1 !== 0,
       ).length,
-      publicUnits: records
+      publicUnits: savedRecords
         .filter((r) => r.systemType === "PUBLIC")
         .reduce((sum, r) => sum + Math.floor(r.durationHours), 0),
-      publicBanti: records.filter(
+      publicBanti: savedRecords.filter(
         (r) => r.systemType === "PUBLIC" && r.durationHours % 1 !== 0,
       ).length,
-      hopperUnits: records
+      hopperUnits: savedRecords
         .filter((r) => r.systemType === "HOPPER")
         .reduce((sum, r) => sum + Math.floor(r.durationHours), 0),
-      hopperBanti: records.filter(
+      hopperBanti: savedRecords.filter(
         (r) => r.systemType === "HOPPER" && r.durationHours % 1 !== 0,
       ).length,
     };
   }, [
-    records,
+    savedRecords,
     allUnpaidRecords,
     unpaidStaffRecords,
     manualDailyProfits,
@@ -2928,36 +3307,10 @@ export default function App() {
       e.preventDefault();
       e.stopPropagation();
     }
-    try {
-      if (!workingStaffIds.includes(staffId)) return;
-      const isOff = offStaffIds.includes(staffId);
-      const newOffIds = isOff
-        ? offStaffIds.filter((id) => id !== staffId)
-        : [...offStaffIds, staffId];
-
-      const newOffTimes = { ...offTimes };
-      if (isOff) {
-        delete newOffTimes[staffId];
-      } else {
-        newOffTimes[staffId] = Timestamp.now();
-      }
-
-      await updateAttendance(
-        selectedDate,
-        workingStaffIds,
-        newOffIds,
-        newOffTimes,
-        undefined,
-        undefined,
-        undefined,
-        isOff ? { removeOffStaffIds: [staffId] } : {},
-      );
-    } catch (error) {
-      console.error("퇴근 처리 오류:", error);
-      setAlertConfig({
-        message: `퇴근 처리 중 오류: ${getErrorMessage(error, "퇴근 처리 중 오류가 발생했습니다.")}`,
-      });
-    }
+    const member = staff.find((s) => s.id === staffId);
+    if (!member || !workingStaffIds.includes(staffId)) return;
+    if (offStaffIds.includes(staffId)) await returnStaffFromOff([member.name]);
+    else await handleToggleOffMultiple([member.name]);
   };
 
   const executeToggleAttendance = async (staffId: string, isWorking: boolean) => {
@@ -2967,10 +3320,10 @@ export default function App() {
 
     // If removing from working, also remove from off
     const newOffIds = isWorking
-      ? offStaffIds.filter((id) => id !== staffId)
-      : offStaffIds;
+      ? savedOffStaffIds.filter((id) => id !== staffId)
+      : savedOffStaffIds;
 
-    const newOffTimes = { ...offTimes };
+    const newOffTimes = { ...savedOffTimes };
     if (isWorking) {
       delete newOffTimes[staffId];
     }
@@ -4151,6 +4504,7 @@ export default function App() {
                                     const isWaiting =
                                       !isFinished && !ongoingRecord && !isChoice;
 
+                                    const selecting = multiSelected.length > 0;
                                     let durationText = "";
                                     let startStr = "";
                                     if (isOngoing && ongoingRecord) {
@@ -4265,6 +4619,7 @@ export default function App() {
                                           onMultiClick(s.name, isFinished);
                                         }}
                                         onKeyDown={(e) => {
+                                          if (e.target !== e.currentTarget) return;
                                           if (e.key === "Enter" || e.key === " ") {
                                             e.preventDefault();
                                             onMultiClick(s.name, isFinished);
@@ -4426,6 +4781,22 @@ export default function App() {
                                                     {durationText}
                                                   </span>
                                                 </div>
+                                                <button
+                                                  type="button"
+                                                  onPointerDown={(e) => e.stopPropagation()}
+                                                  onClick={(e) => {
+                                                    e.preventDefault();
+                                                    e.stopPropagation();
+                                                    handleFinishFromCard(s.name);
+                                                  }}
+                                                  className={cn(
+                                                    "mt-1.5 flex h-11 w-full cursor-pointer items-center justify-center rounded-lg bg-red-600 text-base font-black leading-none text-white shadow-xs transition-all hover:bg-red-700 active:scale-95 sm:h-8 sm:text-sm",
+                                                    selecting && "pointer-events-none opacity-40",
+                                                  )}
+                                                  title="현시간부로 종료"
+                                                >
+                                                  종료
+                                                </button>
                                               </div>
                                             )}
                                             {isChoice && activeChoice && (
@@ -4440,27 +4811,34 @@ export default function App() {
                                                   <span>초이스</span>
                                                   <span className="font-mono">{activeChoice.choiceTime}</span>
                                                 </div>
-                                                <div className="flex items-center gap-1 w-full pt-0.5">
+                                                <div
+                                                  className={cn(
+                                                    "flex w-full flex-col gap-2.5 pt-0.5 sm:flex-row sm:gap-1",
+                                                    selecting && "pointer-events-none opacity-40",
+                                                  )}
+                                                >
                                                   <button
                                                     type="button"
+                                                    onPointerDown={(e) => e.stopPropagation()}
                                                     onClick={(e) => {
                                                       e.preventDefault();
                                                       e.stopPropagation();
                                                       handleProgressFromChoice(s.name, activeChoice);
                                                     }}
-                                                    className="flex-1 py-1 sm:py-1.5 px-0.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-[10px] sm:text-[11px] rounded-lg shadow-xs transition-all cursor-pointer flex items-center justify-center leading-none tracking-tight"
+                                                    className="h-11 w-full sm:h-auto sm:w-auto sm:flex-1 sm:py-1.5 px-0.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-base sm:text-[11px] rounded-lg shadow-xs transition-all cursor-pointer flex items-center justify-center leading-none tracking-tight"
                                                     title="초이스 보던 가게에 현시간부로 진행 기록"
                                                   >
                                                     진행
                                                   </button>
                                                   <button
                                                     type="button"
+                                                    onPointerDown={(e) => e.stopPropagation()}
                                                     onClick={(e) => {
                                                       e.preventDefault();
                                                       e.stopPropagation();
                                                       handleBounceFromChoice(s.name, activeChoice);
                                                     }}
-                                                    className="flex-1 py-1 sm:py-1.5 px-0.5 bg-rose-600 hover:bg-rose-700 active:scale-95 text-white font-black text-[10px] sm:text-[11px] rounded-lg shadow-xs transition-all cursor-pointer flex items-center justify-center leading-none tracking-tight"
+                                                    className="h-8 w-full sm:h-auto sm:w-auto sm:flex-1 sm:py-1.5 px-0.5 bg-white hover:bg-rose-50 border border-rose-500 text-rose-700 sm:border-0 sm:bg-rose-600 sm:hover:bg-rose-700 sm:text-white active:scale-95 font-black text-[13px] sm:text-[11px] rounded-lg shadow-xs transition-all cursor-pointer flex items-center justify-center leading-none tracking-tight"
                                                     title="현시간부로 튕김 처리 후 대기 상태로 복귀"
                                                   >
                                                     튕김
@@ -4496,22 +4874,24 @@ export default function App() {
                                             </span>
                                           )}
                                         </div>
-                                        <div
-                                          className="absolute bottom-1 left-1 z-10 flex flex-col items-start gap-0.5 pointer-events-none"
-                                          title={`당일 초이스율 ${staffChoiceRate ?? "-"}% · 연장율 ${staffExtensionRate ?? "-"}%`}
-                                        >
-                                          <span className="px-1 py-0.5 rounded bg-rose-100 border border-rose-200 text-[8px] sm:text-[9px] leading-none font-black text-rose-700 shadow-2xs whitespace-nowrap">
-                                            초 {staffChoiceRate !== null ? `${staffChoiceRate}%` : "-"}
-                                          </span>
-                                          <span className="px-1 py-0.5 rounded bg-indigo-100 border border-indigo-200 text-[8px] sm:text-[9px] leading-none font-black text-indigo-700 shadow-2xs whitespace-nowrap">
-                                            연 {staffExtensionRate !== null ? `${staffExtensionRate}%` : "-"}
-                                          </span>
-                                        </div>
-                                        <div
-                                          className="absolute bottom-1 right-1 z-10 px-1 py-0.5 rounded-md bg-stone-800 text-white text-[9px] sm:text-[10px] leading-none font-black shadow-2xs pointer-events-none whitespace-nowrap"
-                                          title={`당일 현재까지 총 ${staffTotalUnitsText}개`}
-                                        >
-                                          {staffTotalUnitsText}개
+                                        <div className="pointer-events-none mt-1.5 flex w-full flex-wrap items-center justify-center gap-0.5">
+                                          <div
+                                            className="flex items-center gap-0.5"
+                                            title={`당일 초이스율 ${staffChoiceRate ?? "-"}% · 연장율 ${staffExtensionRate ?? "-"}%`}
+                                          >
+                                            <span className="px-1 py-0.5 rounded bg-rose-100 border border-rose-200 text-[8px] sm:text-[9px] leading-none font-black text-rose-700 shadow-2xs whitespace-nowrap">
+                                              초 {staffChoiceRate !== null ? `${staffChoiceRate}%` : "-"}
+                                            </span>
+                                            <span className="px-1 py-0.5 rounded bg-indigo-100 border border-indigo-200 text-[8px] sm:text-[9px] leading-none font-black text-indigo-700 shadow-2xs whitespace-nowrap">
+                                              연 {staffExtensionRate !== null ? `${staffExtensionRate}%` : "-"}
+                                            </span>
+                                          </div>
+                                          <div
+                                            className="px-1 py-0.5 rounded-md bg-stone-800 text-white text-[9px] sm:text-[10px] leading-none font-black shadow-2xs whitespace-nowrap"
+                                            title={`당일 현재까지 총 ${staffTotalUnitsText}개`}
+                                          >
+                                            {staffTotalUnitsText}개
+                                          </div>
                                         </div>
                                       </div>
                                     );
@@ -4923,7 +5303,7 @@ export default function App() {
                       />
                     ) : viewMode === "unpaid" ? (
                       <UnpaidDetailView
-                        records={records}
+                        records={savedRecords}
                         allUnpaidRecords={allUnpaidRecords}
                         staff={staff}
                         selectedDate={selectedDate}
@@ -4942,7 +5322,7 @@ export default function App() {
                           setPendingUnpaidRecordIds(null)
                         }
                       />
-                    ) : records.length === 0 &&
+                    ) : savedRecords.length === 0 &&
                       bouncedRecords.length === 0 &&
                       unpaidStaffRecords.filter((r) => r.date < selectedDate)
                         .length === 0 ? (
@@ -4956,7 +5336,7 @@ export default function App() {
                       </div>
                     ) : viewMode === "list" ? (
                       <ListView
-                        records={records}
+                        records={savedRecords}
                         unpaidStaffRecords={unpaidStaffRecords.filter(
                           (r) => r.date < selectedDate,
                         )}
@@ -4993,7 +5373,7 @@ export default function App() {
                       />
                     ) : (
                       <SettlementView
-                        records={records}
+                        records={savedRecords}
                         unpaidStaffRecords={unpaidStaffRecords.filter(
                           (r) => r.date < selectedDate,
                         )}
@@ -5137,7 +5517,7 @@ export default function App() {
                   <DetailBreakdownModal
                     type={detailModal.type}
                     records={
-                      detailModal.type === "unpaid" ? allUnpaidRecords : records
+                      detailModal.type === "unpaid" ? allUnpaidRecords : savedRecords
                     }
                     unpaidStaffRecords={pastUnpaidStaffRecords}
                     allUnpaidRecords={allUnpaidRecords}
@@ -5167,12 +5547,12 @@ export default function App() {
                 activeChoices={activeChoices}
                 onToggleAttendance={handleToggleAttendance}
                 onToggleOff={handleToggleOff}
-                onToggleOffMultiple={(names) => handleToggleOffMultiple(names).then(() => undefined)}
+                onToggleOffMultiple={(names) => void handleToggleOffMultiple(names)}
                 onBounceMultiple={handleBounceMultiple}
                 onChoiceMultiple={handleChoiceMultiple}
                 onCancelChoiceMultiple={handleCancelChoiceMultiple}
                 onProgressMultiple={handleProgressMultiple}
-                onFinishMultiple={(names) => handleFinishMultiple(names).then(() => undefined)}
+                onFinishMultiple={(names) => void handleFinishMultiple(names)}
                 onAddRecord={(names) => {
                   handleAddRecordForStaff(
                     Array.isArray(names) ? names : [names],
@@ -5298,7 +5678,7 @@ export default function App() {
                     date={selectedDate}
                     staff={staff}
                     workingStaffIds={workingStaffIds}
-                    records={records}
+                    records={savedRecords}
                     manualDailyProfits={manualDailyProfits}
                     onAlert={(message) => setAlertConfig({ message })}
                   />
@@ -5306,6 +5686,13 @@ export default function App() {
               </AnimatePresence>
 
               {renderMultiSelectBar()}
+
+              <UndoToast
+                toast={undoToast}
+                raised={multiSelected.length > 0}
+                onUndo={() => void undoLastAction()}
+                onClose={() => setUndoToast(null)}
+              />
 
               {/* Floating Bottom Staff Search Bar */}
               <FloatingStaffSearchBar
@@ -7045,11 +7432,11 @@ function useMultiSelect(
 
     return (
       <div
-        className="fixed bottom-20 sm:bottom-24 left-1/2 -translate-x-1/2 bg-stone-900/95 backdrop-blur-md border border-stone-700 text-white px-2 sm:px-4 py-1.5 sm:py-2.5 rounded-2xl shadow-2xl flex items-center gap-1 sm:gap-2 z-[9999] animate-in slide-in-from-bottom-5 fade-in duration-200 max-w-[98vw]"
+        className="fixed bottom-20 sm:bottom-24 left-1/2 -translate-x-1/2 bg-stone-900/95 backdrop-blur-md border border-stone-700 text-white px-2.5 sm:px-4 py-2.5 rounded-2xl shadow-2xl grid grid-cols-4 gap-2 sm:flex sm:items-center z-[9999] animate-in slide-in-from-bottom-5 fade-in duration-200 w-[calc(100vw-1rem)] sm:w-auto sm:max-w-[98vw]"
         onContextMenu={(e) => e.preventDefault()}
         style={{ WebkitTouchCallout: "none", WebkitUserSelect: "none" }}
       >
-        <div className="font-black whitespace-nowrap text-[11px] sm:text-xs pl-1 pr-0.5 text-stone-200 shrink-0">
+        <div className="order-4 flex items-center justify-center font-black whitespace-nowrap text-base sm:order-none sm:text-xs sm:pl-1 sm:pr-0.5 text-stone-200 shrink-0">
           <span className="hidden sm:inline">{multiSelected.length}명 선택됨</span>
           <span className="sm:hidden">{multiSelected.length}명</span>
         </div>
@@ -7059,13 +7446,13 @@ function useMultiSelect(
           hasChoiceStaff ? (
             <button
               type="button"
-              onClick={async () => {
+              onClick={() => {
                 if (onCancelChoice) {
-                  await onCancelChoice(selectedChoiceNames);
+                  void onCancelChoice(selectedChoiceNames);
                 }
                 clearSelection();
               }}
-              className="order-2 bg-purple-700 hover:bg-purple-800 ring-1 ring-purple-400/50 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1"
+              className="order-3 flex h-12 items-center justify-center break-keep sm:order-2 bg-purple-700 hover:bg-purple-800 ring-1 ring-purple-400/50 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] leading-tight sm:text-xs sm:whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer gap-1"
               title="초이스 취소 (대기 상태로 복귀)"
             >
               <RotateCcw className="w-3 h-3 text-purple-200 hidden sm:inline" />
@@ -7074,13 +7461,13 @@ function useMultiSelect(
           ) : (
             <button
               type="button"
-              onClick={async () => {
+              onClick={() => {
                 if (onChoice) {
-                  await onChoice(multiSelected);
+                  void onChoice(multiSelected);
                 }
                 clearSelection();
               }}
-              className="order-2 bg-purple-600 hover:bg-purple-700 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1"
+              className="order-3 flex h-12 items-center justify-center sm:order-2 bg-purple-600 hover:bg-purple-700 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1"
               title="초이스 등록"
             >
               <Sparkles className="w-3 h-3 text-purple-200 hidden sm:inline" />
@@ -7093,11 +7480,11 @@ function useMultiSelect(
         {onProgress && (
           <button
             type="button"
-            onClick={async () => {
-              await onProgress(multiSelected);
+            onClick={() => {
+              void onProgress(multiSelected);
               clearSelection();
             }}
-            className="order-3 bg-emerald-600 hover:bg-emerald-700 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1"
+            className="order-2 flex h-12 items-center justify-center sm:order-3 bg-emerald-600 hover:bg-emerald-700 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1"
           >
             <Play className="w-3 h-3 text-emerald-200 fill-emerald-200 hidden sm:inline" />
             <span>진행</span>
@@ -7108,11 +7495,11 @@ function useMultiSelect(
         {onToggleOff && (
           <button
             type="button"
-            onClick={async () => {
-              await onToggleOff(multiSelected);
+            onClick={() => {
+              void onToggleOff(multiSelected);
               clearSelection();
             }}
-            className="order-1 bg-stone-800 hover:bg-stone-700 border border-stone-600 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-stone-100 shrink-0 cursor-pointer"
+            className="order-5 flex h-12 items-center justify-center sm:order-1 bg-stone-800 hover:bg-stone-700 border border-stone-600 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-stone-100 shrink-0 cursor-pointer"
           >
             퇴근
           </button>
@@ -7122,11 +7509,11 @@ function useMultiSelect(
         {onBounce && (
           <button
             type="button"
-            onClick={async () => {
-              await onBounce(multiSelected);
+            onClick={() => {
+              void onBounce(multiSelected);
               clearSelection();
             }}
-            className="order-4 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1 bg-rose-600 hover:bg-rose-700"
+            className="order-7 flex h-12 items-center justify-center sm:order-4 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1 bg-rose-600 hover:bg-rose-700"
           >
             튕김
           </button>
@@ -7136,11 +7523,11 @@ function useMultiSelect(
         {onFinish && (
           <button
             type="button"
-            onClick={async () => {
-              await onFinish(multiSelected);
+            onClick={() => {
+              void onFinish(multiSelected);
               clearSelection();
             }}
-            className="order-6 bg-red-500 hover:bg-red-600 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer"
+            className="order-1 flex h-12 items-center justify-center sm:order-6 bg-red-500 hover:bg-red-600 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer"
           >
             종료
           </button>
@@ -7153,7 +7540,7 @@ function useMultiSelect(
             onCompleteSelection(multiSelected);
             clearSelection();
           }}
-          className="order-5 bg-blue-500 hover:bg-blue-600 px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer"
+          className="order-6 flex h-12 items-center justify-center sm:order-5 bg-blue-500 hover:bg-blue-600 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer"
         >
           <span className="hidden sm:inline">일괄 기록</span>
           <span className="sm:hidden">일괄기록</span>
@@ -7163,7 +7550,7 @@ function useMultiSelect(
         <button
           type="button"
           onClick={clearSelection}
-          className="order-7 bg-stone-700 hover:bg-stone-600 text-stone-300 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap active:scale-95 shrink-0 cursor-pointer"
+          className="order-8 flex h-12 items-center justify-center sm:order-7 bg-stone-700 hover:bg-stone-600 text-stone-300 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap active:scale-95 shrink-0 cursor-pointer"
         >
           취소
         </button>
