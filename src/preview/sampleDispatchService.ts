@@ -7,6 +7,8 @@ import {
   type BulkCollectionOperation,
   type BulkCollectionSaveResult,
 } from "../lib/bulkCollect";
+import { dispatchDocId } from "../lib/pendingActions";
+import { undoBlockedReason, type UndoPlan, type UndoResult } from "../lib/undoAction";
 import type { ActiveChoice, BouncedRecord, DispatchRecord, Staff, StaffType } from "../types";
 import {
   buildSampleRecords,
@@ -15,6 +17,22 @@ import {
   SAMPLE_DATE,
   SAMPLE_ESTABLISHMENTS,
 } from "./sampleData";
+
+export const FIXED_UID = "office_admin";
+
+/** 느린 연결과 저장 실패를 미리보기에서 만들어 보기 위한 값. 화면 콘솔이나 자동 확인에서 바꾼다. */
+const network = { delayMs: 0, failNext: 0 };
+if (typeof window !== "undefined") {
+  (window as any).__HIGH_PUBLIC_PREVIEW_NETWORK__ = network;
+}
+
+async function simulateSave() {
+  if (network.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, network.delayMs));
+  if (network.failNext > 0) {
+    network.failNext -= 1;
+    throw new Error("미리보기 저장 실패");
+  }
+}
 
 const records = buildSampleRecords();
 const staff = buildSampleStaff();
@@ -115,10 +133,14 @@ export const checkTimeOverlap = (
 export const subscribeToDispatches = (
   date: string,
   callback: (records: DispatchRecord[]) => void,
+  _onError?: (error: Error) => void,
+  onSync?: (synced: boolean) => void,
 ) => {
   const emit = () => callback(records.filter((record) => record.date === date));
   dispatchListeners.add(emit);
   emit();
+  onSync?.(network.delayMs === 0);
+  if (network.delayMs > 0) setTimeout(() => onSync?.(true), network.delayMs);
   return () => dispatchListeners.delete(emit);
 };
 
@@ -180,11 +202,11 @@ export const subscribeToAttendance = (
     const day = attendance.get(date);
     callback({
       staffIds: day?.staffIds || [],
-      offStaffIds: day?.offStaffIds || [],
+      offStaffIds: [...(day?.offStaffIds || [])],
       checkInTimes: day?.checkInTimes || {},
-      offTimes: day?.offTimes || {},
+      offTimes: { ...day?.offTimes },
       manualDailyProfits: day?.manualDailyProfits || {},
-      activeChoices: day?.activeChoices || {},
+      activeChoices: { ...day?.activeChoices },
     });
   };
   attendanceListeners.add(emit);
@@ -240,8 +262,10 @@ export const subscribeToBouncedByDateRange = (
 export const subscribeToAttendanceByDateRange = subscribeToWeeklyAttendance;
 
 export const updateDispatch = async (id: string, data: Partial<DispatchRecord>) => {
-  const record = records.find((item) => item.id === id);
-  if (!record) return;
+  await simulateSave();
+  const index = records.findIndex((item) => item.id === id);
+  if (index < 0) return;
+  const record = (records[index] = { ...records[index] });
   applyPatch(record as unknown as Record<string, unknown>, data as Record<string, unknown>);
   emitAll();
 };
@@ -337,7 +361,14 @@ export const payUnpaidDispatches = async (
 };
 
 export const addDispatch = async (data: Partial<DispatchRecord> & { date: string }) => {
-  const id = `sample-${records.length + 1}`;
+  await simulateSave();
+  const id = dispatchDocId(
+    FIXED_UID,
+    data.date,
+    data.staffName || "",
+    new Date(data.startTime?.toDate ? data.startTime.toDate() : data.startTime),
+    new Date(data.endTime?.toDate ? data.endTime.toDate() : data.endTime),
+  );
   records.unshift({
     id,
     uid: "sample",
@@ -358,20 +389,74 @@ export const addDispatch = async (data: Partial<DispatchRecord> & { date: string
   return id;
 };
 
-export const deleteDispatch = async (id: string) => {
+export const deleteDispatch = async (id: string): Promise<Record<string, any> | undefined> => {
+  await simulateSave();
   const index = records.findIndex((record) => record.id === id);
-  if (index >= 0) records.splice(index, 1);
+  const [removed] = index >= 0 ? records.splice(index, 1) : [];
   emitAll();
+  return removed;
+};
+
+export const undoStaffAction = async (plan: UndoPlan): Promise<UndoResult> => {
+  const result: UndoResult = { undone: [], blocked: [] };
+  const day = ensureAttendance(plan.date);
+  for (const item of plan.items) {
+    try {
+      await simulateSave();
+    } catch {
+      result.blocked.push({ name: item.name, reason: "연결 문제로 확인하지 못했습니다", retry: true });
+      continue;
+    }
+    const recordId =
+      item.kind === "off" ? undefined : item.kind === "bounce" ? item.removed?.id : item.recordId;
+    const index = records.findIndex((record) => record.id === recordId);
+    const record = records[index];
+    const bounceIndex =
+      item.kind === "bounce" ? bounced.findIndex((entry) => entry.id === item.bounceId) : -1;
+    const reason = undoBlockedReason(item, {
+      attendance: day,
+      record,
+      bounce: bounced[bounceIndex],
+      others: records.filter(
+        (entry) =>
+          entry.date === plan.date && entry.staffName === item.name && entry.id !== recordId,
+      ),
+    });
+    if (reason) {
+      result.blocked.push({ name: item.name, reason });
+      continue;
+    }
+    if (item.kind === "off") {
+      day.offStaffIds = day.offStaffIds.filter((id) => id !== item.staffId);
+      delete day.offTimes[item.staffId];
+    } else {
+      if (item.kind === "finish") records[index] = { ...record, endTime: record.startTime };
+      if (item.kind === "progress") records.splice(index, 1);
+      if (item.kind === "bounce") {
+        bounced.splice(bounceIndex, 1);
+        if (item.removed) records.unshift(item.removed.data as DispatchRecord);
+      }
+      if (item.kind !== "finish" && item.choice) {
+        day.activeChoices[item.choice.key] = item.choice.value;
+      }
+    }
+    result.undone.push(item.name);
+  }
+  emitAll();
+  return result;
 };
 
 export const addBouncedRecord = async (data: Omit<BouncedRecord, "id" | "createdAt" | "uid">) => {
+  await simulateSave();
+  const id = `bounce-${Date.now()}-${bounced.length + 1}`;
   bounced.push({
     ...data,
-    id: `bounce-${bounced.length + 1}`,
+    id,
     uid: "sample",
     createdAt: previewStamp(new Date().toISOString()),
   });
   emitAll();
+  return id;
 };
 
 export const deleteBouncedRecord = async (id: string) => {
@@ -442,11 +527,21 @@ export const updateAttendance = async (
   customCheckInTimes?: Record<string, ReturnType<typeof previewStamp>>,
   manualDailyProfits?: Record<string, number>,
   activeChoices?: Record<string, ActiveChoice>,
+  intent: { removeStaffIds?: string[]; removeOffStaffIds?: string[] } = {},
 ) => {
+  await simulateSave();
   const day = ensureAttendance(date);
-  day.staffIds = staffIds;
-  day.offStaffIds = offStaffIds;
-  day.offTimes = offTimes;
+  // 실제 저장과 같이 넘긴 사람만 더하고, 지우라고 한 사람만 뺀다.
+  const removeStaff = intent.removeStaffIds || [];
+  const removeOff = [...(intent.removeOffStaffIds || []), ...removeStaff];
+  day.staffIds = [...new Set([...day.staffIds, ...staffIds])].filter(
+    (id) => !removeStaff.includes(id),
+  );
+  day.offStaffIds = [...new Set([...day.offStaffIds, ...offStaffIds])].filter(
+    (id) => !removeOff.includes(id),
+  );
+  day.offTimes = { ...day.offTimes, ...offTimes };
+  removeOff.forEach((id) => delete day.offTimes[id]);
   if (customCheckInTimes) day.checkInTimes = { ...day.checkInTimes, ...customCheckInTimes };
   if (manualDailyProfits) day.manualDailyProfits = manualDailyProfits;
   if (activeChoices) day.activeChoices = activeChoices;
@@ -468,6 +563,7 @@ export const setActiveChoicesMultiple = async (
   establishmentName: string,
   choiceTime: string,
 ) => {
+  await simulateSave();
   const day = ensureAttendance(date);
   for (const name of staffNames) {
     day.activeChoices[name] = { establishmentName, choiceTime };
@@ -476,6 +572,7 @@ export const setActiveChoicesMultiple = async (
 };
 
 export const removeActiveChoicesMultiple = async (date: string, names: string[]) => {
+  await simulateSave();
   const day = ensureAttendance(date);
   for (const name of names) delete day.activeChoices[name];
   emitAll();
