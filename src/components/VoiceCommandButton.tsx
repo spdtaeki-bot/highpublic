@@ -70,7 +70,7 @@ export function VoiceMicButtonView({
           type="button"
           onClick={onDismissCaption}
           aria-label="음성 안내 닫기"
-          className="fixed top-[4.5rem] left-3 z-[80] w-[min(18rem,calc(100vw-1.5rem))] rounded-2xl bg-stone-950/95 px-3 py-2 text-left text-white shadow-xl sm:top-20"
+          className="fixed top-[6.25rem] left-3 z-[80] w-[min(18rem,calc(100vw-1.5rem))] rounded-2xl bg-stone-950/95 px-3 py-2 text-left text-white shadow-xl sm:top-20"
         >
           <p className="text-xs font-black text-stone-300">들음</p>
           <p className="text-xl font-black leading-snug">{heard || "…"}</p>

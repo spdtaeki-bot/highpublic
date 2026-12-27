@@ -929,7 +929,7 @@ export default function App() {
           staffColumn.offsetWidth / 2;
       }
 
-      const fixedHeaderOffset = window.innerWidth >= 640 ? 84 : 72;
+      const fixedHeaderOffset = window.innerWidth >= 640 ? 84 : 108;
       const targetTop = Math.max(
         0,
         recordElement.getBoundingClientRect().top +
@@ -983,6 +983,26 @@ export default function App() {
     } catch (error) {
       console.error("설치 오류:", error);
     }
+  };
+
+  /**
+   * 리스트 탭에 있는 자리로 이동한다. 다른 탭이면 리스트로 바꾸고 화면이 그려질 때까지 기다린다.
+   * focus는 자리를 찾아 이동했으면 true를 돌려준다.
+   */
+  const focusOnListTab = (focus: () => boolean, onMissing?: () => void) => {
+    let framesLeft = viewMode === "list" ? 1 : 90;
+    if (viewMode !== "list") setViewMode("list");
+    const attempt = () => {
+      if (focus()) {
+        requestAnimationFrame(focus);
+      } else if (framesLeft > 0) {
+        framesLeft -= 1;
+        requestAnimationFrame(attempt);
+      } else {
+        onMissing?.();
+      }
+    };
+    attempt();
   };
 
   const handleFocusStaff = (staffName: string) => {
@@ -1074,22 +1094,43 @@ export default function App() {
       return false;
     };
 
-    if (scrollToCard()) {
-      requestAnimationFrame(scrollToCard);
-      return;
-    }
+    focusOnListTab(scrollToCard, () => {
+      document
+        .getElementById("attendance-status-section")
+        ?.scrollIntoView({ behavior: "auto", block: "start" });
+      const target = staff.find((s) => isSameStaffIdentity(s.name, staffName));
+      const isWorking = !!(target?.id && workingStaffIds.includes(target.id));
+      const isOff = !!(target?.id && offStaffIds.includes(target.id));
+      setAlertConfig({
+        message: isOff
+          ? `${staffName} 님은 퇴근 처리되어 인원 현황에 표시되지 않습니다.`
+          : isWorking
+            ? `${staffName} 님은 출근했지만 인원 현황에서 카드를 찾지 못했습니다. 다시 눌러 주세요.`
+            : `${staffName} 님은 ${format(parseISO(selectedDate), "M월 d일")} 출근 기록이 없어 인원 현황에 표시되지 않습니다.`,
+      });
+    });
+  };
 
-    // 인원 현황에는 오늘 출근한 직원만 표시되므로, 카드가 없으면 미출근 상태
-    const attendanceSection = document.getElementById("attendance-status-section");
-    if (attendanceSection) {
-      attendanceSection.scrollIntoView({ behavior: "auto", block: "start" });
-    }
-    const target = staff.find((s) => isSameStaffIdentity(s.name, staffName));
-    const isOff = !!(target?.id && offStaffIds.includes(target.id));
-    setAlertConfig({
-      message: isOff
-        ? `${staffName} 님은 퇴근 처리되어 인원 현황에 표시되지 않습니다.`
-        : `${staffName} 님은 오늘 출근 처리되지 않아 인원 현황에 표시되지 않습니다.`,
+  const handleFocusListSection = (sectionId: string) => {
+    focusOnListTab(() => {
+      const section = document.getElementById(sectionId);
+      if (!section) return false;
+      const headerHeight = document.querySelector("header")?.getBoundingClientRect().height || 64;
+      const targetTop = Math.max(
+        0,
+        section.getBoundingClientRect().top + window.scrollY - headerHeight - 16,
+      );
+      document.documentElement.scrollTop = targetTop;
+      document.body.scrollTop = targetTop;
+      section.animate(
+        [
+          { boxShadow: "0 0 0 0 rgba(16, 185, 129, 0)" },
+          { boxShadow: "0 0 0 4px rgba(16, 185, 129, 0.45)" },
+          { boxShadow: "0 0 0 0 rgba(16, 185, 129, 0)" },
+        ],
+        { duration: 500, easing: "ease-out" },
+      );
+      return true;
     });
   };
 
@@ -1111,10 +1152,6 @@ export default function App() {
   };
 
   const handleFocusStaffRecord = (staffName: string) => {
-    if (viewMode !== "list") {
-      setViewMode("list");
-    }
-
     // 현재 선택된 날짜의 records에서 해당 직원의 기록 검색 (소속까지 완벽히 일치하는 직원만 엄격히 검색)
     const staffRecords = records.filter((r) => {
       return isSameStaffIdentity(r.staffName || "", staffName);
@@ -1210,9 +1247,11 @@ export default function App() {
       }
     };
 
-    // 지연 시간(setTimeout) 없이 즉시 실행하여 순간이동 포커싱
-    instantFocus();
-    requestAnimationFrame(instantFocus);
+    focusOnListTab(() => {
+      if (!document.getElementById("attendance-status-section")) return false;
+      instantFocus();
+      return true;
+    });
   };
 
   const isStaffClockedIn = (staffName: string) => {
@@ -3142,7 +3181,7 @@ export default function App() {
             <div className="min-h-screen bg-stone-50 text-stone-900 font-sans w-full max-w-full overflow-x-clip relative">
               {/* Header - Fixed to top of viewport like Excel freeze panes */}
               <header className="fixed top-0 left-0 right-0 z-50 bg-white/95 backdrop-blur-md border-b border-stone-200 shadow-xs w-full">
-                <div className="max-w-5xl mx-auto px-1.5 sm:px-4 h-14 sm:h-16 flex items-center justify-between w-full gap-1">
+                <div className="max-w-5xl mx-auto px-1.5 sm:px-4 h-[5.75rem] sm:h-16 flex flex-wrap sm:flex-nowrap items-center content-center justify-between w-full gap-1">
                   <div className="flex items-center gap-1 sm:gap-2 shrink-0">
                     <button
                       onClick={handleInstallClick}
@@ -3165,12 +3204,12 @@ export default function App() {
                     </span>
                   </div>
 
-                  <div className="flex bg-stone-200/90 p-1 rounded-xl overflow-x-auto min-w-0 hide-scrollbar">
+                  <div className="order-last sm:order-none w-full sm:w-auto grid grid-cols-4 sm:flex bg-stone-200/90 p-1 rounded-xl sm:overflow-x-auto min-w-0 hide-scrollbar">
                     <button
                       type="button"
                       onClick={() => handleViewModeNavigation("list")}
                       className={cn(
-                        "px-2 sm:px-3 py-1 rounded-lg text-[10px] sm:text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0",
+                        "px-2 sm:px-3 min-h-9 sm:min-h-0 py-1 rounded-lg text-sm sm:text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0",
                         viewMode === "list"
                           ? "bg-white shadow-sm text-stone-900"
                           : "text-stone-500 hover:text-stone-700",
@@ -3182,7 +3221,7 @@ export default function App() {
                       type="button"
                       onClick={() => handleViewModeNavigation("settlement")}
                       className={cn(
-                        "px-2 sm:px-3 py-1 rounded-lg text-[10px] sm:text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0",
+                        "px-2 sm:px-3 min-h-9 sm:min-h-0 py-1 rounded-lg text-sm sm:text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0",
                         viewMode === "settlement"
                           ? "bg-indigo-600 shadow-sm text-white"
                           : "text-stone-500 hover:text-stone-700",
@@ -3194,13 +3233,14 @@ export default function App() {
                       type="button"
                       onClick={() => handleViewModeNavigation("unpaid")}
                       className={cn(
-                        "px-2 sm:px-3 py-1 rounded-lg text-[10px] sm:text-xs font-bold transition-all cursor-pointer flex items-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0",
+                        "px-2 sm:px-3 min-h-9 sm:min-h-0 py-1 rounded-lg text-sm sm:text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0",
                         viewMode === "unpaid"
                           ? "bg-red-600 shadow-sm text-white"
                           : "text-stone-500 hover:text-stone-700",
                       )}
                     >
-                      <span>총미수금 상세</span>
+                      <span className="sm:hidden">미수</span>
+                      <span className="hidden sm:inline">총미수금 상세</span>
                       {stats.unpaidAmount > 0 && (
                         <span
                           className={cn(
@@ -3218,7 +3258,7 @@ export default function App() {
                       type="button"
                       onClick={() => handleViewModeNavigation("stats")}
                       className={cn(
-                        "px-2 sm:px-3 py-1 rounded-lg text-[10px] sm:text-xs font-bold transition-all cursor-pointer flex items-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0",
+                        "px-2 sm:px-3 min-h-9 sm:min-h-0 py-1 rounded-lg text-sm sm:text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0",
                         viewMode === "stats"
                           ? "bg-violet-600 shadow-sm text-white"
                           : "text-stone-500 hover:text-stone-700",
@@ -3342,7 +3382,7 @@ export default function App() {
               </header>
 
               {/* Fixed header height spacer so content starts directly below it without jump */}
-              <div className="h-14 sm:h-16 w-full shrink-0 pointer-events-none" aria-hidden="true" />
+              <div className="h-[5.75rem] sm:h-16 w-full shrink-0 pointer-events-none" aria-hidden="true" />
 
               <main className="max-w-5xl mx-auto px-2.5 sm:px-4 pt-4 sm:pt-8 pb-28 w-full max-w-full overflow-x-clip">
                 {viewMode === "list" && (
@@ -3740,7 +3780,7 @@ export default function App() {
                 </div>
 
                 {/* Today's Working Staff Cards */}
-                <div id="attendance-status-section" className="mb-6 bg-white border border-stone-200 rounded-2xl p-3.5 sm:p-5 shadow-sm scroll-mt-20 relative">
+                <div id="attendance-status-section" className="mb-6 bg-white border border-stone-200 rounded-2xl p-3.5 sm:p-5 shadow-sm scroll-mt-28 sm:scroll-mt-20 relative">
                   <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4 border-b border-stone-100 pb-3">
                     <div className="flex flex-wrap items-center gap-2">
                       <div className="bg-stone-900 rounded-lg p-1.5 shrink-0">
@@ -3955,7 +3995,7 @@ export default function App() {
 
                         <div
                           id="attendance-staff-groups-section"
-                          className="h-0 scroll-mt-20"
+                          className="h-0 scroll-mt-28 sm:scroll-mt-20"
                           aria-hidden="true"
                         />
 
@@ -4489,7 +4529,7 @@ export default function App() {
                 {/* Live Progress Status Section (진행현황) */}
                 <div
                   id="progress-status-section"
-                  className="mb-6 bg-white border border-stone-200 rounded-2xl p-3.5 sm:p-5 shadow-sm scroll-mt-20 relative"
+                  className="mb-6 bg-white border border-stone-200 rounded-2xl p-3.5 sm:p-5 shadow-sm scroll-mt-28 sm:scroll-mt-20 relative"
                 >
                   {/* Header & Overview Summary Badges */}
                   <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4 border-b border-stone-100 pb-3">
@@ -5273,6 +5313,7 @@ export default function App() {
                 workingStaffIds={workingStaffIds}
                 offStaffIds={offStaffIds}
                 onFocusStaff={handleFocusStaffCard}
+                onFocusSection={handleFocusListSection}
               />
 
               <VoiceCommandButton
@@ -7457,7 +7498,7 @@ function ListView({
               id={`staff-column-${name}`}
               key={name}
               className={cn(
-                "w-44 shrink-0 flex flex-col gap-2 transition-all duration-300 relative rounded-2xl scroll-mt-20 sm:scroll-mt-24",
+                "w-44 shrink-0 flex flex-col gap-2 transition-all duration-300 relative rounded-2xl scroll-mt-28 sm:scroll-mt-24",
                 highlightedStaffColumn === name &&
                   "ring-4 ring-red-500 shadow-[0_0_20px_rgba(239,68,68,0.6)] z-30 animate-pulse",
               )}
@@ -8099,7 +8140,7 @@ function ListView({
                         key={record.id}
                         onClick={() => onEditRecord(record)}
                         className={cn(
-                          "p-2 rounded-xl border shadow-sm cursor-pointer transition-all active:scale-95 relative scroll-mt-24",
+                          "p-2 rounded-xl border shadow-sm cursor-pointer transition-all active:scale-95 relative scroll-mt-28 sm:scroll-mt-24",
                           isOngoing
                             ? "bg-purple-600 border-purple-700 text-white"
                             : collectionState === "unpaid"

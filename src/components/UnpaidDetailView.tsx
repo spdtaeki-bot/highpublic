@@ -632,7 +632,7 @@ export function UnpaidDetailView({
       );
       if (!target) return false;
 
-      const fixedHeaderOffset = window.innerWidth >= 640 ? 84 : 72;
+      const fixedHeaderOffset = window.innerWidth >= 640 ? 84 : 108;
       const targetTop = Math.max(
         0,
         target.getBoundingClientRect().top +
