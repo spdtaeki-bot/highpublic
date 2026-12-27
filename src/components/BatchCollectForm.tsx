@@ -145,14 +145,9 @@ export function BatchCollectForm({
           )}
         </div>
       </div>
-      <div className="flex gap-1.5 mt-0.5">
+      <div className="flex flex-col gap-4 mt-1">
         <button 
-          onClick={() => onPass(initialMethod)}
-          className="flex-1 py-1.5 bg-stone-200 text-stone-700 rounded-xl text-[10px] font-black hover:bg-stone-300 transition-all cursor-pointer"
-        >
-          패스
-        </button>
-        <button 
+          type="button"
           onClick={() => {
             const date = dateInputRef.current?.value || '';
             const time = timeInputRef.current?.value || '';
@@ -163,16 +158,26 @@ export function BatchCollectForm({
               alert('날짜와 시간을 4자리씩 입력해주세요.');
             }
           }}
-          className="flex-2 py-1.5 bg-stone-900 text-white rounded-xl text-[11px] font-black hover:bg-stone-800 transition-all shadow-sm cursor-pointer"
+          className="w-full min-h-12 px-3 bg-stone-900 text-white rounded-xl text-base font-black hover:bg-stone-800 transition-all shadow-sm cursor-pointer"
         >
           확인 (수금 완료)
         </button>
-        <button 
-          onClick={onCancel}
-          className="px-3 py-1.5 bg-white text-stone-500 rounded-xl text-[10px] font-black border border-stone-300 cursor-pointer"
-        >
-          취소
-        </button>
+        <div className="flex items-center justify-between">
+          <button 
+            type="button"
+            onClick={onCancel}
+            className="min-h-10 px-5 bg-white text-stone-500 rounded-xl text-xs font-black border border-stone-300 cursor-pointer"
+          >
+            취소
+          </button>
+          <button 
+            type="button"
+            onClick={() => onPass(initialMethod)}
+            className="min-h-10 px-5 bg-stone-200 text-stone-700 rounded-xl text-xs font-black hover:bg-stone-300 transition-all cursor-pointer"
+          >
+            패스
+          </button>
+        </div>
       </div>
     </div>
   );

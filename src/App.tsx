@@ -150,6 +150,7 @@ import {
   type VoiceDecision,
   type VoiceRosterPerson,
 } from "./lib/voiceCommand";
+import { findDuplicateCollect } from "./lib/duplicateCollect";
 import {
   calculateEstablishmentCollection,
   getRecordCollectionHistory,
@@ -8847,24 +8848,18 @@ const DetailBreakdownModal = React.memo(function DetailBreakdownModal({
         collectedAt.setHours(hour, minute, 0, 0);
 
         if (!forceCollect) {
-          // Check for duplicate collectedAt time (compare up to minutes)
-          const duplicateRecord = records.find((r) => {
-            if (r.paymentMethod === "UNPAID" || !r.collectedAt) return false;
-            const rDate = r.collectedAt.toDate
-              ? r.collectedAt.toDate()
-              : new Date(r.collectedAt);
-            return (
-              rDate.getMonth() === collectedAt.getMonth() &&
-              rDate.getDate() === collectedAt.getDate() &&
-              rDate.getHours() === collectedAt.getHours() &&
-              rDate.getMinutes() === collectedAt.getMinutes()
-            );
+          const target =
+            records.find((r) => r.id === id) ||
+            allUnpaidRecords.find((r) => r.id === id);
+          const duplicateRecord = findDuplicateCollect(records, {
+            establishmentName: target?.establishmentName || "",
+            collectedAt,
+            depositorName,
+            amount: customAmount ?? target?.totalAmount ?? 0,
           });
 
           if (duplicateRecord) {
-            const currentRec =
-              records.find((r) => r.id === id) ||
-              allUnpaidRecords.find((r) => r.id === id);
+            const currentRec = target;
             const rDate = duplicateRecord.collectedAt.toDate
               ? duplicateRecord.collectedAt.toDate()
               : new Date(duplicateRecord.collectedAt);
@@ -9121,18 +9116,14 @@ const DetailBreakdownModal = React.memo(function DetailBreakdownModal({
         collectedAt.setHours(hour, minute, 0, 0);
 
         if (!forceCollect) {
-          // Check for duplicate collectedAt time (compare up to minutes)
-          const duplicateRecord = records.find((r) => {
-            if (r.paymentMethod === "UNPAID" || !r.collectedAt) return false;
-            const rDate = r.collectedAt.toDate
-              ? r.collectedAt.toDate()
-              : new Date(r.collectedAt);
-            return (
-              rDate.getMonth() === collectedAt.getMonth() &&
-              rDate.getDate() === collectedAt.getDate() &&
-              rDate.getHours() === collectedAt.getHours() &&
-              rDate.getMinutes() === collectedAt.getMinutes()
-            );
+          const batchTarget = recordsToUpdate.filter((r) => r.paymentMethod === "UNPAID");
+          const duplicateRecord = findDuplicateCollect(records, {
+            establishmentName: batchTarget[0]?.establishmentName || "",
+            collectedAt,
+            depositorName,
+            amount:
+              customTotalAmount ??
+              batchTarget.reduce((sum, r) => sum + (r.totalAmount || 0), 0),
           });
 
           if (duplicateRecord) {
