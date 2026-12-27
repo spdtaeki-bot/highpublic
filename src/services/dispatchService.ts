@@ -13,6 +13,8 @@ import {
   getDocFromServer,
   setDoc,
   getDocs,
+  getDocsFromServer,
+  FieldPath,
   arrayUnion,
   arrayRemove,
   deleteField,
@@ -33,6 +35,13 @@ import {
   commitBulkCollectRestore,
   planBulkCollectionWrites,
 } from '../lib/bulkCollect';
+import { dispatchDocId } from '../lib/pendingActions';
+import {
+  undoBlockedReason,
+  type UndoItem,
+  type UndoPlan,
+  type UndoResult,
+} from '../lib/undoAction';
 import { DispatchRecord, BouncedRecord, SystemType, StaffType, ActiveChoice } from '../types';
 import {
   buildActiveChoiceFieldWrites,
@@ -52,7 +61,7 @@ const BOUNCED_COLLECTION = 'bounced_records';
 const STAFF_COLLECTION = 'staff';
 const ATTENDANCE_COLLECTION = 'attendance';
 const ESTABLISHMENT_COLLECTION = 'establishments';
-const FIXED_UID = 'office_admin';
+export const FIXED_UID = 'office_admin';
 
 export enum OperationType {
   CREATE = 'create',
@@ -616,9 +625,15 @@ export const updateManualDailyProfitsMultiple = async (
   }
 };
 
-export const subscribeToAttendance = (date: string, callback: (data: { staffIds: string[], offStaffIds: string[], checkInTimes?: Record<string, any>, offTimes?: Record<string, any>, manualDailyProfits?: Record<string, number>, activeChoices?: Record<string, ActiveChoice> }) => void, onError?: (error: Error) => void) => {
+export const subscribeToAttendance = (date: string, callback: (data: { staffIds: string[], offStaffIds: string[], checkInTimes?: Record<string, any>, offTimes?: Record<string, any>, manualDailyProfits?: Record<string, number>, activeChoices?: Record<string, ActiveChoice> }) => void, onError?: (error: Error) => void, onSync?: (synced: boolean) => void) => {
   const id = `${FIXED_UID}_${date}`;
-  return onSnapshot(doc(db, ATTENDANCE_COLLECTION, id), (doc) => {
+  let delivered: string | undefined;
+  return onSnapshot(doc(db, ATTENDANCE_COLLECTION, id), { includeMetadataChanges: true }, (doc) => {
+    onSync?.(!doc.metadata.fromCache);
+    // 연결 상태만 바뀐 알림이면 같은 내용을 다시 그리지 않는다.
+    const content = JSON.stringify(doc.data() ?? null);
+    if (content === delivered) return;
+    delivered = content;
     deferWhileCollectTyping("attendance", () => {
       if (doc.exists()) {
         const data = doc.data();
@@ -824,17 +839,16 @@ export const addDispatch = async (data: Omit<DispatchRecord, 'id' | 'uid' | 'cre
 
     // 같은 저장 요청이 렉/더블클릭으로 동시에 들어와도 동일 문서 ID를 사용하여
     // 두 개의 문서가 생기지 않도록 생성 작업을 멱등 처리한다.
-    const safeStaffKey = encodeURIComponent(data.staffName.trim());
-    const dispatchId = [
-      FIXED_UID,
-      data.date,
-      safeStaffKey,
-      start.getTime(),
-      end.getTime(),
-    ].join('_');
+    const dispatchId = dispatchDocId(FIXED_UID, data.date, data.staffName, start, end);
     await setDoc(doc(db, COLLECTION_NAME, dispatchId), cleanRecord);
-    await addEstablishment(data.establishmentName);
+    try {
+      await addEstablishment(data.establishmentName);
+    } catch (error) {
+      // 기록은 이미 저장됐다. 가게 목록 등록 실패를 저장 실패로 알리면 같은 기록을 다시 넣게 된다.
+      console.error('가게 목록 등록 오류:', error);
+    }
     await syncStaffDailyStats(data.staffName, data.date);
+    return dispatchId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, COLLECTION_NAME);
   }
@@ -1165,7 +1179,13 @@ export const normalizeDispatchRecord = (id: string, data: Record<string, any>): 
   return record;
 };
 
-export const subscribeToDispatches = (date: string, callback: (records: DispatchRecord[]) => void, onError?: (error: Error) => void) => {
+export const subscribeToDispatches = (
+  date: string,
+  callback: (records: DispatchRecord[]) => void,
+  onError?: (error: Error) => void,
+  /** 서버와 맞춘 자료인지, 이 기기에 남아 있던 자료인지 */
+  onSync?: (synced: boolean) => void,
+) => {
   const q = query(
     collection(db, COLLECTION_NAME),
     where('uid', '==', FIXED_UID),
@@ -1173,7 +1193,11 @@ export const subscribeToDispatches = (date: string, callback: (records: Dispatch
     orderBy('startTime', 'desc')
   );
 
-  return onSnapshot(q, (snapshot) => {
+  let delivered = false;
+  return onSnapshot(q, { includeMetadataChanges: true }, (snapshot) => {
+    onSync?.(!snapshot.metadata.fromCache);
+    if (delivered && snapshot.docChanges().length === 0) return;
+    delivered = true;
     deferWhileCollectTyping("records", () => {
       const records = snapshot.docs.map(doc => normalizeDispatchRecord(doc.id, doc.data()));
       callback(records);
@@ -1238,7 +1262,8 @@ export const fetchPaidStaffDispatches = async (): Promise<DispatchRecord[]> => {
   );
 };
 
-export const deleteDispatch = async (id: string) => {
+/** 지운 기록의 원본을 돌려준다. 되돌리기에서 그대로 다시 만들 때 쓴다. */
+export const deleteDispatch = async (id: string): Promise<Record<string, any> | undefined> => {
   try {
     const docSnap = await getDoc(doc(db, COLLECTION_NAME, id));
     const docData = docSnap.data();
@@ -1246,10 +1271,96 @@ export const deleteDispatch = async (id: string) => {
     if (docData) {
       await syncStaffDailyStats(docData.staffName, docData.date);
     }
+    return docData;
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `${COLLECTION_NAME}/${id}`);
   }
 };
+
+/**
+ * 방금 한 진행, 종료, 튕김, 퇴근을 되돌린다.
+ * 트랜잭션에서 서버의 현재 값을 다시 읽고, 이 기기가 저장한 그대로일 때만 바꾼다.
+ * 그사이 다른 기기에서 바뀐 사람은 건드리지 않고 이유와 함께 돌려준다.
+ */
+export const undoStaffAction = async (plan: UndoPlan): Promise<UndoResult> => {
+  const result: UndoResult = { undone: [], blocked: [] };
+  // 출근부 문서를 함께 고치는 동작이 있어 한 사람씩 처리한다.
+  for (const item of plan.items) {
+    try {
+      const reason = await undoOne(plan.date, item);
+      if (reason) result.blocked.push({ name: item.name, reason });
+      else result.undone.push(item.name);
+    } catch (error) {
+      console.error('되돌리기 오류:', error);
+      result.blocked.push({ name: item.name, reason: '연결 문제로 확인하지 못했습니다', retry: true });
+    }
+  }
+  return result;
+};
+
+async function undoOne(date: string, item: UndoItem): Promise<string | null> {
+  const attendanceRef = doc(db, ATTENDANCE_COLLECTION, `${FIXED_UID}_${date}`);
+  if (item.kind === 'off') {
+    return runTransaction(db, async (transaction) => {
+      const attendance = (await transaction.get(attendanceRef)).data();
+      const reason = undoBlockedReason(item, { attendance, others: [] });
+      if (reason) return reason;
+      transaction.update(
+        attendanceRef,
+        'offStaffIds', arrayRemove(item.staffId),
+        new FieldPath('offTimes', item.staffId), deleteField(),
+      );
+      return null;
+    });
+  }
+
+  const recordId = item.kind === 'bounce' ? item.removed?.id : item.recordId;
+  const recordRef = recordId ? doc(db, COLLECTION_NAME, recordId) : null;
+  // 이름을 바꾼 직원은 기록에 예전 이름이 남아 있을 수 있어 저장된 이름으로 찾는다.
+  const stored = item.kind === 'bounce'
+    ? item.removed?.data
+    : recordRef && (await getDocFromServer(recordRef)).data();
+  const staffName: string = stored?.staffName || item.name;
+  // 트랜잭션은 조건 검색을 할 수 없어 같은 사람의 다른 기록은 바로 전에 서버에서 읽는다.
+  const others = (await getDocsFromServer(query(
+    collection(db, COLLECTION_NAME),
+    where('uid', '==', FIXED_UID),
+    where('staffName', '==', staffName),
+    where('date', '==', date),
+  ))).docs
+    .filter((snapshot) => snapshot.id !== recordId)
+    .map((snapshot) => ({ id: snapshot.id, ...snapshot.data() } as DispatchRecord));
+  const bounceRef = item.kind === 'bounce' ? doc(db, BOUNCED_COLLECTION, item.bounceId) : null;
+
+  const reason = await runTransaction(db, async (transaction) => {
+    const attendance = (await transaction.get(attendanceRef)).data();
+    const record = recordRef ? (await transaction.get(recordRef)).data() : undefined;
+    const bounce = bounceRef ? (await transaction.get(bounceRef)).data() : undefined;
+    const blocked = undoBlockedReason(item, { attendance, record, bounce, others });
+    if (blocked) return blocked;
+
+    if (item.kind === 'finish') {
+      const reopened = { ...record, endTime: record!.startTime } as any;
+      transaction.update(recordRef!, calculateDispatchStats(reopened, others));
+      return null;
+    }
+    if (item.kind === 'progress') transaction.delete(recordRef!);
+    if (item.kind === 'bounce') {
+      transaction.delete(bounceRef!);
+      if (item.removed) transaction.set(recordRef!, item.removed.data);
+    }
+    if (item.choice) {
+      transaction.update(
+        attendanceRef,
+        new FieldPath('activeChoices', item.choice.key),
+        sanitizeForFirestore(item.choice.value),
+      );
+    }
+    return null;
+  });
+  if (!reason && recordId) await syncStaffDailyStats(staffName, date);
+  return reason;
+}
 
 export const addBouncedRecord = async (data: Omit<BouncedRecord, 'id' | 'createdAt' | 'uid'>) => {
   try {

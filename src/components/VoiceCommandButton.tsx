@@ -1,11 +1,25 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Mic } from "lucide-react";
+import { playChime, prepareChime } from "../lib/chime";
 import {
+  isReplyEcho,
+  isSpokenEcho,
   isSpeechRecognitionSupported,
   speakKorean,
+  stopSpeaking,
   VOICE_CAPTION_RESULT_MS,
   VOICE_CAPTION_WAITING_MS,
 } from "../lib/voiceCommand";
+
+/** 결과 안내를 읽은 직후 이 시간 안에 들린 같은 말은 앱 목소리로 본다. */
+const ECHO_WINDOW_MS = 4000;
+
+export interface VoiceReply {
+  message: string;
+  listenAgain?: boolean;
+  /** 화면 글과 다르게 짧게 읽을 말. 빈 문자열이면 읽지 않는다. */
+  speech?: string;
+}
 
 interface SpeechResultEvent {
   results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }>;
@@ -70,7 +84,7 @@ export function VoiceMicButtonView({
           type="button"
           onClick={onDismissCaption}
           aria-label="음성 안내 닫기"
-          className="fixed top-[4.5rem] left-3 z-[80] w-[min(18rem,calc(100vw-1.5rem))] rounded-2xl bg-stone-950/95 px-3 py-2 text-left text-white shadow-xl sm:top-20"
+          className="fixed top-[6.25rem] left-3 z-[80] w-[min(18rem,calc(100vw-1.5rem))] rounded-2xl bg-stone-950/95 px-3 py-2 text-left text-white shadow-xl sm:top-20"
         >
           <p className="text-xs font-black text-stone-300">들음</p>
           <p className="text-xl font-black leading-snug">{heard || "…"}</p>
@@ -127,9 +141,11 @@ export function VoiceCommandButton({
   onCommand,
   onPendingExpired,
 }: {
+  /** showProgress: 저장이 끝나기 전에 알아들은 내용을 화면에 먼저 보인다. */
   onCommand: (
     transcripts: string[],
-  ) => Promise<string | { message: string; listenAgain?: boolean }>;
+    showProgress: (text: string) => void,
+  ) => Promise<VoiceReply>;
   onPendingExpired?: () => void;
 }) {
   const [listening, setListening] = useState(false);
@@ -148,6 +164,11 @@ export function VoiceCommandButton({
   const stickyRef = useRef(false);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const waitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 방금 읽은 결과 안내. 다음 듣기에서 되돌아온 앱 목소리를 거른다. */
+  const lastReplyRef = useRef({ text: "", endedAt: 0 });
+  const lastQuestionRef = useRef("");
+  /** 마이크를 다시 누르면 앞선 명령이 끝나도 듣기를 이어서 시작하지 않는다. */
+  const pressRef = useRef(0);
   const onPendingExpiredRef = useRef(onPendingExpired);
   onCommandRef.current = onCommand;
   onPendingExpiredRef.current = onPendingExpired;
@@ -208,6 +229,16 @@ export function VoiceCommandButton({
       hideCaption();
     }, VOICE_CAPTION_RESULT_MS);
   };
+
+  const showProgress = (text: string) => {
+    if (!aliveRef.current) return;
+    clearHideTimer();
+    setMessage(text);
+  };
+
+  const isOwnVoice = (text: string) =>
+    Date.now() - lastReplyRef.current.endedAt < ECHO_WINDOW_MS &&
+    isReplyEcho(text, lastReplyRef.current.text);
 
   const dismissCaption = () => {
     clearHideTimer();
@@ -285,7 +316,8 @@ export function VoiceCommandButton({
       if (wasWaiting) onPendingExpiredRef.current?.();
     };
     recognition.onend = () => {
-      if (recognitionRef.current === recognition) recognitionRef.current = null;
+      if (recognitionRef.current && recognitionRef.current !== recognition) return;
+      recognitionRef.current = null;
       if (!aliveRef.current) return;
       listeningRef.current = false;
       setListening(false);
@@ -322,30 +354,34 @@ export function VoiceCommandButton({
         if (wasWaiting) onPendingExpiredRef.current?.();
         return;
       }
+      // 첫 후보가 앱 목소리면 나머지 후보도 같은 소리를 잘못 받아 적은 것이다.
+      if (!stickyRef.current && isOwnVoice(transcripts[0])) {
+        setHeard("");
+        if (sessionRef.current) start();
+        return;
+      }
+      // 질문이 되돌아온 소리는 명령 처리 쪽에서 거르고 다시 듣는다. 알아들은 것처럼 울리지 않게만 한다.
+      if (!stickyRef.current || !isSpokenEcho(transcripts[0], lastQuestionRef.current)) playChime();
       setHeard(transcripts[0]);
       setAlternatives(transcripts);
+      const press = pressRef.current;
       void onCommandRef
-        .current(transcripts)
-        .then((result) => {
-          const text = typeof result === "string" ? result : result.message;
-          const listenAgain = typeof result === "object" && !!result.listenAgain;
+        .current(transcripts, showProgress)
+        .catch((): VoiceReply => ({ message: "저장 실패" }))
+        .then(async ({ message: text, listenAgain = false, speech = text }) => {
           if (text) showMessage(text, listenAgain);
-          const keepGoing = listenAgain || (continuousRef.current && sessionRef.current);
-          if (keepGoing && aliveRef.current && !stopRef.current) {
-            window.setTimeout(() => {
-              if (aliveRef.current && !stopRef.current) start();
-            }, listenAgain ? 250 : 0);
-          } else {
-            sessionRef.current = false;
-            setSession(false);
+          if (listenAgain && speech) lastQuestionRef.current = speech;
+          if (press === pressRef.current && speech) {
+            await speakKorean(speech);
+            if (!listenAgain) lastReplyRef.current = { text: speech, endedAt: Date.now() };
           }
-        })
-        .catch(() => {
-          const text = "저장 실패";
-          speakKorean(text);
-          showMessage(text);
-          if (continuousRef.current && sessionRef.current && aliveRef.current && !stopRef.current) start();
-          else setSession(false);
+          if (press !== pressRef.current || !aliveRef.current) return;
+          if (listenAgain || (continuousRef.current && sessionRef.current)) {
+            start();
+            return;
+          }
+          sessionRef.current = false;
+          setSession(false);
         });
     };
 
@@ -362,7 +398,9 @@ export function VoiceCommandButton({
   };
 
   const onPress = () => {
+    pressRef.current += 1;
     if (listening || sessionRef.current) {
+      stopSpeaking();
       stopRef.current = true;
       sessionRef.current = false;
       setSession(false);
@@ -370,6 +408,8 @@ export function VoiceCommandButton({
       setListening(false);
       return;
     }
+    prepareChime();
+    stopSpeaking();
     stopRef.current = false;
     sessionRef.current = continuousRef.current;
     setSession(continuousRef.current);
@@ -381,6 +421,8 @@ export function VoiceCommandButton({
     continuousRef.current = next;
     setContinuous(next);
     if (!next) {
+      pressRef.current += 1;
+      stopSpeaking();
       stopRef.current = true;
       sessionRef.current = false;
       setSession(false);

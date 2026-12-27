@@ -44,6 +44,7 @@ import {
   isOnSiteHistoryEntry,
 } from "../lib/utils";
 import { BatchCollectForm } from "./BatchCollectForm";
+import { findDuplicateCollect } from "../lib/duplicateCollect";
 import { BulkCollectionEntryModal } from "./BulkCollectionEntryModal";
 import { EstablishmentAdditionalCollectForm } from "./EstablishmentAdditionalCollectForm";
 import { CollectionRoundBadges } from "./CollectionRoundBadges";
@@ -631,7 +632,7 @@ export function UnpaidDetailView({
       );
       if (!target) return false;
 
-      const fixedHeaderOffset = window.innerWidth >= 640 ? 84 : 72;
+      const fixedHeaderOffset = window.innerWidth >= 640 ? 84 : 108;
       const targetTop = Math.max(
         0,
         target.getBoundingClientRect().top +
@@ -1210,17 +1211,14 @@ export function UnpaidDetailView({
         collectedAt.setHours(hour, minute, 0, 0);
 
         if (!forceCollect) {
-          const duplicateRecord = combinedRecords.find((r) => {
-            if (r.paymentMethod === "UNPAID" || !r.collectedAt) return false;
-            const rDate = r.collectedAt.toDate
-              ? r.collectedAt.toDate()
-              : new Date(r.collectedAt);
-            return (
-              rDate.getMonth() === collectedAt.getMonth() &&
-              rDate.getDate() === collectedAt.getDate() &&
-              rDate.getHours() === collectedAt.getHours() &&
-              rDate.getMinutes() === collectedAt.getMinutes()
-            );
+          const batchTarget = recordsToUpdate.filter((r) => r.paymentMethod === "UNPAID");
+          const duplicateRecord = findDuplicateCollect(combinedRecords, {
+            establishmentName: batchTarget[0]?.establishmentName || "",
+            collectedAt,
+            depositorName,
+            amount:
+              customTotalAmount ??
+              batchTarget.reduce((sum, r) => sum + (r.totalAmount || 0), 0),
           });
 
           if (duplicateRecord) {

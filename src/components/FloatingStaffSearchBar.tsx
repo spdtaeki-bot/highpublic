@@ -17,6 +17,7 @@ interface FloatingStaffSearchBarProps {
   workingStaffIds: string[];
   offStaffIds: string[];
   onFocusStaff: (staffName: string) => void;
+  onFocusSection: (sectionId: string) => void;
 }
 
 export function FloatingStaffSearchBar({
@@ -24,6 +25,7 @@ export function FloatingStaffSearchBar({
   workingStaffIds,
   offStaffIds,
   onFocusStaff,
+  onFocusSection,
 }: FloatingStaffSearchBarProps) {
   const [searchTerm, setSearchTerm] = useState("");
   const [isOpen, setIsOpen] = useState(false);
@@ -87,23 +89,7 @@ export function FloatingStaffSearchBar({
 
   const focusSection = (sectionId: string) => {
     setIsOpen(false);
-    const section = document.getElementById(sectionId);
-    if (!section) return;
-
-    const targetTop = Math.max(
-      0,
-      section.getBoundingClientRect().top + window.scrollY - 80,
-    );
-    document.documentElement.scrollTop = targetTop;
-    document.body.scrollTop = targetTop;
-    section.animate(
-      [
-        { boxShadow: "0 0 0 0 rgba(16, 185, 129, 0)" },
-        { boxShadow: "0 0 0 4px rgba(16, 185, 129, 0.45)" },
-        { boxShadow: "0 0 0 0 rgba(16, 185, 129, 0)" },
-      ],
-      { duration: 500, easing: "ease-out" },
-    );
+    onFocusSection(sectionId);
   };
 
   if (isMinimized) {

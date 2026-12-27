@@ -617,8 +617,8 @@ function CollectFormBody({
         </div>
 
         <div className="flex flex-col gap-1">
-          <div className="flex items-center justify-between ml-1">
-            <span className="text-[10px] font-black text-amber-950 uppercase">
+          <div className="flex flex-col gap-1.5">
+            <span className="ml-1 text-[10px] font-black text-amber-950 uppercase">
               3. {mode === "ADD" ? "추가로 받은 금액 (+원)" : "조정할 최종 총 수금액 (원)"}
             </span>
             {shortage > 0 && mode === "ADD" && (
@@ -631,7 +631,7 @@ function CollectFormBody({
                   bridge.current.accepted.amount = next;
                   commit();
                 }}
-                className="text-[10px] font-black text-amber-800 underline hover:text-amber-950 cursor-pointer"
+                className="min-h-11 w-full rounded-xl border-2 border-amber-700 bg-amber-100 px-3 text-sm font-black text-amber-950 hover:bg-amber-200 active:scale-[0.98] transition-all cursor-pointer"
               >
                 미수 잔액({shortage.toLocaleString()}원) 전액 채우기
               </button>
