@@ -148,7 +148,7 @@ function laterRecordProblem(others: DispatchRecord[], startMs: number): string |
   const clash = others.some(
     (record) => isOngoingRecord(record) || toMillis(record.endTime) > startMs,
   );
-  return clash ? "그사이 새 기록이 생겼습니다" : null;
+  return clash ? "시간이 겹치는 다른 기록이 있습니다" : null;
 }
 
 function normalized(value: unknown): unknown {

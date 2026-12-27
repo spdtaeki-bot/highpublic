@@ -47,8 +47,8 @@ test("다른 기기에서 고친 종료 기록은 되돌리지 않는다", () =>
   assert.match(blocked({ ...base, paymentMethod: "CASH" })!, /수정됐습니다/);
   assert.match(blocked({ ...base, isStaffPaid: true })!, /수정됐습니다/);
   assert.match(blocked({ ...base, collectionHistory: [{}] })!, /수정됐습니다/);
-  assert.match(blocked(base, [other("22:45", "22:45")])!, /새 기록/);
-  assert.match(blocked(base, [other("22:45", "23:30")])!, /새 기록/);
+  assert.match(blocked(base, [other("22:45", "22:45")])!, /겹치는 다른 기록/);
+  assert.match(blocked(base, [other("22:45", "23:30")])!, /겹치는 다른 기록/);
 });
 
 test("종료한 뒤 새 초이스가 들어갔으면 되돌리지 않는다", () => {
