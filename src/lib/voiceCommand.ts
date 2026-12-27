@@ -839,7 +839,7 @@ export function isSpokenEcho(heard: string, prompt: string): boolean {
   return hangulCount(key) >= 4 && pronunciationSimilarity(key, question) >= 0.8;
 }
 
-const REPLY_ENDINGS = /(완료|실패|습니다|주세요)$/;
+const REPLY_ENDINGS = /(완료|실패|니다|주세요)$/;
 
 /**
  * 앱이 방금 읽은 결과 안내를 마이크가 다시 들은 것인지.
@@ -1217,7 +1217,7 @@ function acceptFinish(
       timeProblem: true,
       spoken: spokenTime
         ? `${names} 시작이 ${formatSpokenTime(check.startTime)}입니다. 종료 시각을 다시 말해 주세요`
-        : `${names} 시작이 ${formatSpokenTime(check.startTime)}라 지금 시각으로 종료할 수 없습니다. 종료 시각을 말해 주세요`,
+        : `${names} 시작이 ${formatSpokenTime(check.startTime)}입니다. 지금 시각으로 종료할 수 없습니다. 종료 시각을 말해 주세요`,
     };
   }
   const decision = accept("finish", people, "", "종료", check.time, undefined, estimated);

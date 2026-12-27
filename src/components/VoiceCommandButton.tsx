@@ -3,6 +3,7 @@ import { Mic } from "lucide-react";
 import { playChime, prepareChime } from "../lib/chime";
 import {
   isReplyEcho,
+  isSpokenEcho,
   isSpeechRecognitionSupported,
   speakKorean,
   stopSpeaking,
@@ -165,6 +166,7 @@ export function VoiceCommandButton({
   const waitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** 방금 읽은 결과 안내. 다음 듣기에서 되돌아온 앱 목소리를 거른다. */
   const lastReplyRef = useRef({ text: "", endedAt: 0 });
+  const lastQuestionRef = useRef("");
   /** 마이크를 다시 누르면 앞선 명령이 끝나도 듣기를 이어서 시작하지 않는다. */
   const pressRef = useRef(0);
   const onPendingExpiredRef = useRef(onPendingExpired);
@@ -358,7 +360,8 @@ export function VoiceCommandButton({
         if (sessionRef.current) start();
         return;
       }
-      playChime();
+      // 질문이 되돌아온 소리는 명령 처리 쪽에서 거르고 다시 듣는다. 알아들은 것처럼 울리지 않게만 한다.
+      if (!stickyRef.current || !isSpokenEcho(transcripts[0], lastQuestionRef.current)) playChime();
       setHeard(transcripts[0]);
       setAlternatives(transcripts);
       const press = pressRef.current;
@@ -367,6 +370,7 @@ export function VoiceCommandButton({
         .catch((): VoiceReply => ({ message: "저장 실패" }))
         .then(async ({ message: text, listenAgain = false, speech = text }) => {
           if (text) showMessage(text, listenAgain);
+          if (listenAgain && speech) lastQuestionRef.current = speech;
           if (press === pressRef.current && speech) {
             await speakKorean(speech);
             if (!listenAgain) lastReplyRef.current = { text: speech, endedAt: Date.now() };

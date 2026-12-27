@@ -966,6 +966,7 @@ test("앱이 읽은 결과 안내는 명령으로 듣지 않는다", () => {
   }
   assert.equal(isReplyEcho("다시 말해 주세요", "가게 이름을 다시 말해 주세요"), true);
   assert.equal(isReplyEcho("저장 실패", "저장 실패"), true);
+  assert.equal(isReplyEcho("박선아는 진행 중이 아닙니다", "박선아는 진행 중이 아닙니다"), true);
   assert.equal(isReplyEcho("박선아 되돌렸습니다", "박선아 되돌렸습니다"), true);
 });
 
