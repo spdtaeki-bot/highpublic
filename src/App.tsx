@@ -8083,10 +8083,10 @@ function ListView({
                               : "",
                         )}
                       >
-                        <div className="flex justify-between items-start mb-0.5">
+                        <div className="flex justify-between items-start gap-1 mb-0.5">
                           <div
                             className={cn(
-                              "px-1.5 py-0.5 rounded text-[8px] font-bold",
+                              "px-1.5 py-0.5 rounded text-[8px] font-bold shrink-0",
                               record.systemType === "TABLE"
                                 ? "bg-emerald-100 text-emerald-700"
                                 : record.systemType === "PUBLIC"
@@ -8100,10 +8100,10 @@ function ListView({
                                 ? "P"
                                 : "H"}
                           </div>
-                          <div className="text-right">
+                          <div className="text-right min-w-0">
                             <div
                               className={cn(
-                                "text-[11px] font-black leading-none",
+                                "text-[18px] font-black leading-none tracking-tight whitespace-nowrap",
                                 isOngoing ? "text-white" : "text-stone-900",
                               )}
                             >
@@ -8112,7 +8112,7 @@ function ListView({
                             </div>
                             <div
                               className={cn(
-                                "text-[8px] font-bold mt-0.5",
+                                "text-[12px] font-bold mt-0.5 leading-tight whitespace-nowrap",
                                 isOngoing
                                   ? "text-purple-200 animate-pulse"
                                   : "text-stone-500",
