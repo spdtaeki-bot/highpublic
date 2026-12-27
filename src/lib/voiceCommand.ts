@@ -1216,8 +1216,8 @@ function acceptFinish(
       ok: false,
       timeProblem: true,
       spoken: spokenTime
-        ? `${names} 시작이 ${formatSpokenTime(check.startTime)}입니다. 종료 시각을 다시 말해 주세요`
-        : `${names} 시작이 ${formatSpokenTime(check.startTime)}입니다. 지금 시각으로 종료할 수 없습니다. 종료 시각을 말해 주세요`,
+        ? `${names} 시작이 ${formatSpokenTime(check.startTime)}입니다. 이름과 종료 시각을 다시 말해 주세요`
+        : `${names} 시작이 ${formatSpokenTime(check.startTime)}입니다. 지금 시각으로 종료할 수 없습니다. 이름과 종료 시각을 말해 주세요`,
     };
   }
   const decision = accept("finish", people, "", "종료", check.time, undefined, estimated);
