@@ -140,6 +140,8 @@ import { CollectionRoundBadges } from "./components/CollectionRoundBadges";
 import { SearchField } from "./components/SearchField";
 import { ChoiceSetupModal } from "./components/ChoiceSetupModal";
 import { ChoiceActionModal } from "./components/ChoiceActionModal";
+import { MobileMoneyBar } from "./components/MobileMoneyBar";
+import { PHONE_WIDTH, useMediaQuery } from "./lib/useMediaQuery";
 import { VoiceCommandButton, type VoiceReply } from "./components/VoiceCommandButton";
 import {
   applyNameClarification,
@@ -582,6 +584,12 @@ export default function App() {
   const [savedOffTimes, setOffTimes] = useState<Record<string, any>>({});
   const [recordsDate, setRecordsDate] = useState("");
   const [attendanceDate, setAttendanceDate] = useState("");
+  const [dispatchesSynced, setDispatchesSynced] = useState(false);
+  const [attendanceSynced, setAttendanceSynced] = useState(false);
+  const [syncLate, setSyncLate] = useState(false);
+  const [moneyOpen, setMoneyOpen] = useState(false);
+  const isPhone = useMediaQuery(PHONE_WIDTH);
+  const synced = dispatchesSynced && attendanceSynced;
   const [pendingOps, setPendingOps] = useState<PendingOp[]>([]);
   const [weeklyAttendanceData, setWeeklyAttendanceData] = useState<
     Array<{ date: string; staffIds: string[]; checkInTimes?: Record<string, any> }>
@@ -877,10 +885,16 @@ export default function App() {
   const [completedAllOffCaptures, setCompletedAllOffCaptures] = useState<
     Record<string, true>
   >(() => readAllOffCaptures());
+  /** 휴대폰에서 이 날짜의 자료가 이미 화면에 있으면, 다시 연결하는 동안 화면을 가리지 않는다. */
+  const keepScreen =
+    isPhone && recordsDate === selectedDate && attendanceDate === selectedDate;
+  const keepScreenRef = useRef(keepScreen);
+  keepScreenRef.current = keepScreen;
   const [initError, setInitError] = useState<string | null>(null);
   const [initErrorKind, setInitErrorKind] = useState<
     "firestore-quota" | "storage-quota" | "generic" | null
   >(null);
+  const connectionLost = syncLate || !!initError;
   const dateInputRef = useRef<HTMLInputElement>(null);
 
   const getAllOffCaptureKey = (groupTitle: string, staffNames: string[]) => {
@@ -931,6 +945,7 @@ export default function App() {
     if (loading && isAuthenticated) {
       timeoutId = setTimeout(() => {
         setLoading(false);
+        if (keepScreenRef.current) return;
         setInitErrorKind(null);
         setInitError(
           "데이터를 불러오는 데 시간이 너무 오래 걸립니다. 네트워크 상태를 확인하거나 잠시 후 다시 시도해 주세요. (할당량 초과일 수 있습니다)",
@@ -941,6 +956,13 @@ export default function App() {
       if (timeoutId) clearTimeout(timeoutId);
     };
   }, [loading, isAuthenticated]);
+
+  useEffect(() => {
+    setSyncLate(false);
+    if (synced || !isAuthenticated || !isPageVisible) return;
+    const timer = setTimeout(() => setSyncLate(true), 10000);
+    return () => clearTimeout(timer);
+  }, [synced, isAuthenticated, isPageVisible]);
 
   useEffect(() => {
     if (!isPageVisible) return;
@@ -2757,6 +2779,8 @@ export default function App() {
   useEffect(() => {
     if (isAuthenticated && isPageVisible) {
       setLoading(true);
+      setDispatchesSynced(false);
+      setAttendanceSynced(false);
       const unsubDispatches = subscribeToDispatches(
         selectedDate,
         (data) => {
@@ -2772,8 +2796,10 @@ export default function App() {
         },
         (err) => {
           setLoading(false);
+          setDispatchesSynced(false);
           handleSubscriptionError(err);
         },
+        setDispatchesSynced,
       );
       const unsubAttendance = subscribeToAttendance(
         selectedDate,
@@ -2791,8 +2817,10 @@ export default function App() {
           });
         },
         (err) => {
+          setAttendanceSynced(false);
           handleSubscriptionError(err);
         },
+        setAttendanceSynced,
       );
       const unsubBounced = subscribeToBouncedRecords(
         selectedDate,
@@ -3399,7 +3427,7 @@ export default function App() {
   // Move early returns here to ensure all hooks are called in the same order
   return (
     <AnimatePresence mode="wait">
-      {initError ? (
+      {initError && !(keepScreen && initErrorKind !== "storage-quota") ? (
         <motion.div
           key="error"
           initial={{ opacity: 0 }}
@@ -3576,6 +3604,18 @@ export default function App() {
                     <span className="font-bold text-base sm:text-lg hidden md:inline">
                       정산 프로그램
                     </span>
+                    {!synced && (
+                      <span
+                        role="status"
+                        className={cn(
+                          "sm:hidden flex items-center gap-1 rounded-full px-1.5 py-1 text-[10px] leading-none font-black whitespace-nowrap",
+                          connectionLost ? "bg-red-100 text-red-700" : "bg-amber-100 text-amber-800",
+                        )}
+                      >
+                        <RefreshCw className={cn("w-3 h-3", !connectionLost && "animate-spin")} />
+                        {connectionLost ? "연결 안 됨" : "연결 중"}
+                      </span>
+                    )}
                   </div>
 
                   <div className="order-last sm:order-none w-full sm:w-auto grid grid-cols-4 sm:flex bg-stone-200/90 p-1 rounded-xl sm:overflow-x-auto min-w-0 hide-scrollbar">
@@ -3758,12 +3798,40 @@ export default function App() {
               {/* Fixed header height spacer so content starts directly below it without jump */}
               <div className="h-[5.75rem] sm:h-16 w-full shrink-0 pointer-events-none" aria-hidden="true" />
 
-              <main className="max-w-5xl mx-auto px-2.5 sm:px-4 pt-4 sm:pt-8 pb-28 w-full max-w-full overflow-x-clip">
+              <main className="max-w-5xl mx-auto px-2.5 sm:px-4 pt-3 sm:pt-8 pb-28 w-full max-w-full overflow-x-clip">
+                {initError && (
+                  <div
+                    role="alert"
+                    className="mb-3 rounded-2xl border border-red-200 bg-red-50 p-3 text-red-800"
+                  >
+                    <p className="text-sm font-black">연결 문제가 있습니다. 화면은 마지막으로 받은 자료입니다</p>
+                    <p className="mt-1 text-xs font-medium whitespace-pre-wrap">{initError}</p>
+                    <div className="mt-2 flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => window.location.reload()}
+                        className="min-h-11 flex-1 rounded-xl bg-red-600 text-sm font-black text-white active:scale-95"
+                      >
+                        다시 연결
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInitErrorKind(null);
+                          setInitError(null);
+                        }}
+                        className="min-h-11 rounded-xl border border-red-200 bg-white px-4 text-sm font-bold text-red-700 active:scale-95"
+                      >
+                        닫기
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {viewMode === "list" && (
                   <>
                 {/* Dashboard Stats */}
-                {loading && (
-                  <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 bg-stone-900 text-white px-4 py-2 rounded-full text-xs font-bold shadow-lg flex flex-col items-center gap-2 animate-bounce">
+                {loading && !keepScreen && (
+                  <div className="fixed top-[6.25rem] sm:top-20 left-1/2 -translate-x-1/2 z-50 bg-stone-900 text-white px-4 py-2 rounded-full text-xs font-bold shadow-lg flex flex-col items-center gap-2 animate-bounce">
                     <div className="flex items-center gap-2">
                       <div className="w-2 h-2 bg-emerald-400 rounded-full animate-pulse" />
                       데이터 동기화 중...
@@ -3776,7 +3844,22 @@ export default function App() {
                     </button>
                   </div>
                 )}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
+                {/* 휴대폰에서는 인원 현황이 먼저 보이도록 유형별 갯수를 맨 뒤로 보낸다. */}
+                <div className="flex flex-col sm:block">
+                <MobileMoneyBar
+                  collected={stats.totalRevenue - stats.todayUnpaidAmount}
+                  unpaid={stats.unpaidAmount}
+                  commission={stats.totalCommission}
+                  staffPaid={stats.paidStaffAmount}
+                  open={moneyOpen}
+                  onToggle={() => setMoneyOpen((open) => !open)}
+                />
+                <div
+                  className={cn(
+                    "grid-cols-1 sm:grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8",
+                    moneyOpen ? "grid" : "hidden",
+                  )}
+                >
                   <StatCard
                     title="총 수금액"
                     value={stats.totalRevenue}
@@ -3978,7 +4061,7 @@ export default function App() {
                 </div>
 
                 {/* Unit Stats Breakdown */}
-                <div className="bg-white p-5 rounded-3xl border border-stone-200 shadow-sm mb-8">
+                <div className="order-last sm:order-none bg-white p-5 rounded-3xl border border-stone-200 shadow-sm mb-8">
                   <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 mb-6">
                     <h3 className="text-sm font-bold text-stone-500 flex items-center gap-2">
                       <LayoutDashboard className="w-4 h-4" />
@@ -5249,6 +5332,7 @@ export default function App() {
                         </div>
                       )}
                     </div>
+                  </div>
                   </div>
                   </div>
                   </>

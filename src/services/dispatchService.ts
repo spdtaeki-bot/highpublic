@@ -625,9 +625,15 @@ export const updateManualDailyProfitsMultiple = async (
   }
 };
 
-export const subscribeToAttendance = (date: string, callback: (data: { staffIds: string[], offStaffIds: string[], checkInTimes?: Record<string, any>, offTimes?: Record<string, any>, manualDailyProfits?: Record<string, number>, activeChoices?: Record<string, ActiveChoice> }) => void, onError?: (error: Error) => void) => {
+export const subscribeToAttendance = (date: string, callback: (data: { staffIds: string[], offStaffIds: string[], checkInTimes?: Record<string, any>, offTimes?: Record<string, any>, manualDailyProfits?: Record<string, number>, activeChoices?: Record<string, ActiveChoice> }) => void, onError?: (error: Error) => void, onSync?: (synced: boolean) => void) => {
   const id = `${FIXED_UID}_${date}`;
-  return onSnapshot(doc(db, ATTENDANCE_COLLECTION, id), (doc) => {
+  let delivered: string | undefined;
+  return onSnapshot(doc(db, ATTENDANCE_COLLECTION, id), { includeMetadataChanges: true }, (doc) => {
+    onSync?.(!doc.metadata.fromCache);
+    // 연결 상태만 바뀐 알림이면 같은 내용을 다시 그리지 않는다.
+    const content = JSON.stringify(doc.data() ?? null);
+    if (content === delivered) return;
+    delivered = content;
     deferWhileCollectTyping("attendance", () => {
       if (doc.exists()) {
         const data = doc.data();

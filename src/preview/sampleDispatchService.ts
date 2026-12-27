@@ -20,8 +20,8 @@ import {
 
 export const FIXED_UID = "office_admin";
 
-/** 느린 연결과 저장 실패를 미리보기에서 만들어 보기 위한 값. 화면 콘솔이나 자동 확인에서 바꾼다. */
-const network = { delayMs: 0, failNext: 0 };
+/** 느린 연결, 저장 실패, 구독 오류를 미리보기에서 만들어 보기 위한 값. 화면 콘솔이나 자동 확인에서 바꾼다. */
+const network = { delayMs: 0, failNext: 0, subscribeError: "" };
 if (typeof window !== "undefined") {
   (window as any).__HIGH_PUBLIC_PREVIEW_NETWORK__ = network;
 }
@@ -133,9 +133,14 @@ export const checkTimeOverlap = (
 export const subscribeToDispatches = (
   date: string,
   callback: (records: DispatchRecord[]) => void,
-  _onError?: (error: Error) => void,
+  onError?: (error: Error) => void,
   onSync?: (synced: boolean) => void,
 ) => {
+  if (network.subscribeError) {
+    const error = new Error(network.subscribeError);
+    setTimeout(() => onError?.(error), 0);
+    return () => false;
+  }
   const emit = () => callback(records.filter((record) => record.date === date));
   dispatchListeners.add(emit);
   emit();
@@ -197,6 +202,8 @@ export const subscribeToAttendance = (
     manualDailyProfits?: Record<string, number>;
     activeChoices?: Record<string, ActiveChoice>;
   }) => void,
+  _onError?: (error: Error) => void,
+  onSync?: (synced: boolean) => void,
 ) => {
   const emit = () => {
     const day = attendance.get(date);
@@ -211,6 +218,8 @@ export const subscribeToAttendance = (
   };
   attendanceListeners.add(emit);
   emit();
+  onSync?.(network.delayMs === 0);
+  if (network.delayMs > 0) setTimeout(() => onSync?.(true), network.delayMs);
   return () => attendanceListeners.delete(emit);
 };
 
