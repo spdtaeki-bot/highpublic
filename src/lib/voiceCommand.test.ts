@@ -312,8 +312,8 @@ test("대기 중인 사람은 가게를 말하면 초이스 없이 진행한다"
   assert.equal(timed.ok, true);
   if (timed.ok) {
     assert.equal(timed.action, "progress-direct");
-    assert.equal(timed.time, "10:20");
-    assert.equal(timed.spoken, "서율, 윤서, 리치, 진행 완료");
+    assert.equal(timed.time, "22:20");
+    assert.equal(timed.spoken, "서율, 윤서, 리치, 밤 10시 20분 진행 완료");
   }
 
   const chosen = context([
@@ -425,7 +425,7 @@ test("말한 시각은 초이스와 종료에 쓰고, 없으면 시각을 비워
   const atTen = interpretVoiceCommand("서율 윤서 10시 20분 리치 초이스", crew);
   assert.equal(atTen.ok, true);
   if (atTen.ok) {
-    assert.equal(atTen.time, "10:20");
+    assert.equal(atTen.time, "22:20");
     assert.deepEqual(atTen.staffNames, ["서율", "윤서"]);
     assert.equal(atTen.establishmentName, "리치");
   }
@@ -442,8 +442,8 @@ test("말한 시각은 초이스와 종료에 쓰고, 없으면 시각을 비워
   assert.equal(finished.ok, true);
   if (finished.ok) {
     assert.equal(finished.action, "finish");
-    assert.equal(finished.time, "10:20");
-    assert.equal(finished.spoken, "서율, 윤서, 종료 완료");
+    assert.equal(finished.time, "22:20");
+    assert.equal(finished.spoken, "서율, 윤서, 밤 10시 20분 종료 완료");
   }
 
   const plain = interpretVoiceCommand("서율 진행끝", ongoing);
@@ -510,9 +510,9 @@ test("끝, 끝남, 끝났어, 진행끝, 종료는 모두 종료다", () => {
   assert.equal(timed.ok, true);
   if (timed.ok) {
     assert.equal(timed.action, "finish");
-    assert.equal(timed.time, "10:20");
+    assert.equal(timed.time, "22:20");
     assert.deepEqual(timed.staffNames, ["서율", "윤서"]);
-    assert.equal(timed.spoken, "서율, 윤서, 종료 완료");
+    assert.equal(timed.spoken, "서율, 윤서, 밤 10시 20분 종료 완료");
   }
 });
 
@@ -819,4 +819,140 @@ test("지니서율팅은 두 명의 튕김으로 확인하고, 동작이 없으�
     assert.equal(missingAction.confident, false);
     assert.equal(missingAction.question, "지니, 서율, 룸세븐, 초이스 맞습니까?");
   }
+});
+
+function finishContext(
+  start: string,
+  now: string,
+  options: { isCurrentBusinessDay?: boolean; establishments?: string[] } = {},
+): VoiceContext {
+  return {
+    ...context(
+      [person("서율", { ongoingEstablishment: "리치", ongoingStart: start })],
+      options.establishments,
+    ),
+    clock: { now, isCurrentBusinessDay: options.isCurrentBusinessDay ?? true },
+  };
+}
+
+test("오전/오후 없이 말한 종료 시각은 영업 시간대로 읽고 시각까지 대답한다", () => {
+  const cases: [phrase: string, start: string, now: string, time: string, spoken: string][] = [
+    ["서율 10시 40분 종료", "22:30", "22:42", "22:40", "서율, 밤 10시 40분 종료 완료"],
+    ["서율 밤 10시 40분 종료", "21:00", "22:42", "22:40", "서율, 밤 10시 40분 종료 완료"],
+    ["서율 저녁 7시 종료", "18:10", "19:02", "19:00", "서율, 저녁 7시 종료 완료"],
+    ["서율 12시 종료", "22:30", "00:03", "00:00", "서율, 밤 12시 종료 완료"],
+    ["서율 자정 종료", "22:30", "00:03", "00:00", "서율, 밤 12시 종료 완료"],
+    ["서율 자정에 종료", "22:30", "00:03", "00:00", "서율, 밤 12시 종료 완료"],
+    ["서율 12시 반 종료", "22:30", "00:32", "00:30", "서율, 밤 12시 30분 종료 완료"],
+    ["서율 2시 종료", "23:00", "02:01", "02:00", "서율, 새벽 2시 종료 완료"],
+    ["서율 새벽 두 시 종료", "23:00", "02:01", "02:00", "서율, 새벽 2시 종료 완료"],
+    ["서율 11시 종료", "22:00", "02:00", "23:00", "서율, 밤 11시 종료 완료"],
+    ["서율 6시 종료", "01:00", "06:05", "06:00", "서율, 아침 6시 종료 완료"],
+    ["서율 10시 40분에 종료", "22:30", "22:42", "22:40", "서율, 밤 10시 40분 종료 완료"],
+    ["서율 10:40 종료", "22:30", "22:42", "22:40", "서율, 밤 10시 40분 종료 완료"],
+  ];
+  for (const [phrase, start, now, time, spoken] of cases) {
+    const decision = interpretVoiceCommand(phrase, finishContext(start, now));
+    assert.equal(decision.ok, true, `${phrase}: ${decision.spoken}`);
+    if (!decision.ok) return;
+    assert.equal(decision.time, time, phrase);
+    assert.equal(decision.spoken, spoken, phrase);
+    assert.equal(decision.confident, true, phrase);
+  }
+});
+
+test("오전/오후와 24시간제로 말한 시각은 그대로 따른다", () => {
+  const cases: [phrase: string, start: string, now: string, time: string][] = [
+    ["서율 오후 10시 20분 종료", "22:00", "22:30", "22:20"],
+    ["서율 22시 20분 종료", "22:00", "22:30", "22:20"],
+    ["서율 22:20 종료", "22:00", "22:30", "22:20"],
+    ["서율 0시 10분 종료", "22:00", "00:15", "00:10"],
+    ["서율 02:10 종료", "22:00", "02:15", "02:10"],
+    ["서율 오전 2시 종료", "22:00", "02:15", "02:00"],
+    ["서율 오전 12시 종료", "22:00", "00:15", "00:00"],
+    ["서율 오후 1시 종료", "11:00", "13:05", "13:00"],
+  ];
+  for (const [phrase, start, now, time] of cases) {
+    const decision = interpretVoiceCommand(phrase, finishContext(start, now));
+    assert.equal(decision.ok, true, `${phrase}: ${decision.spoken}`);
+    if (decision.ok) assert.equal(decision.time, time, phrase);
+  }
+  // 오전이라고 분명히 말하면 저녁으로 바꾸지 않고, 길어진 근무시간만 되묻는다.
+  const explicit = interpretVoiceCommand("서율 오전 10시 40분 종료", finishContext("22:30", "10:45"));
+  assert.equal(explicit.ok, true);
+  if (!explicit.ok) return;
+  assert.equal(explicit.time, "10:40");
+  assert.equal(explicit.confident, false);
+  assert.equal(explicit.question, "서율, 아침 10시 40분 종료하면 12시간 10분입니다. 맞습니까?");
+});
+
+test("종료 시각이 시작보다 이르면 저장하지 않고, 근무가 길거나 아직 안 된 시각이면 되묻는다", () => {
+  const early = interpretVoiceCommand("서율 10시 종료", finishContext("22:30", "22:42"));
+  assert.equal(early.ok, false);
+  assert.match(early.spoken, /시작이 밤 10시 30분입니다/);
+
+  const long = interpretVoiceCommand("서율 종료", finishContext("20:00", "05:00"));
+  assert.equal(long.ok, true);
+  if (long.ok) {
+    assert.equal(long.confident, false);
+    assert.equal(long.time, undefined);
+    assert.equal(long.question, "서율, 지금 종료하면 9시간입니다. 맞습니까?");
+  }
+
+  const future = interpretVoiceCommand("서율 새벽 2시 종료", finishContext("22:30", "23:00"));
+  assert.equal(future.ok, true);
+  if (future.ok) {
+    assert.equal(future.confident, false);
+    assert.match(future.question, /아직 안 된 시각/);
+  }
+
+  // 지난 날짜를 보고 있으면 지금 시각과 비교하지 않는다.
+  const past = interpretVoiceCommand(
+    "서율 2시 종료",
+    finishContext("22:30", "20:00", { isCurrentBusinessDay: false }),
+  );
+  assert.equal(past.ok, true);
+  if (past.ok) {
+    assert.equal(past.time, "02:00");
+    assert.equal(past.confident, true);
+  }
+});
+
+test("시각이 이상한 말은 시각만 다르게 들린 다른 후보로 저장하지 않는다", () => {
+  const decision = interpretVoiceHearings(
+    ["서율 10시 종료", "서율 10시 40분 종료"],
+    finishContext("22:30", "22:42"),
+  );
+  assert.equal(decision.ok, false);
+  assert.match(decision.spoken, /시작이/);
+});
+
+test("가게나 사람 이름에 든 밤, 새벽은 시각으로 떼지 않는다", () => {
+  const night = interpretVoiceCommand("민주 달밤 10시 초이스", {
+    ...context([person("하퍼 민주")], ["달밤", "홍콩"]),
+    clock: { now: "21:50", isCurrentBusinessDay: true },
+  });
+  assert.equal(night.ok, true, night.spoken);
+  if (night.ok) {
+    assert.equal(night.establishmentName, "달밤");
+    assert.equal(night.time, "22:00");
+  }
+  const dawn = interpretVoiceCommand("민주 새벽 10시 초이스", context([person("하퍼 민주")], ["새벽", "홍콩"]));
+  assert.equal(dawn.ok, true, dawn.spoken);
+  if (dawn.ok) {
+    assert.equal(dawn.establishmentName, "새벽");
+    assert.equal(dawn.time, "22:00");
+  }
+});
+
+test("퇴근처럼 말한 시각을 저장하지 않는 동작은 시각을 읽어 주지 않는다", () => {
+  const off = interpretVoiceCommand("서율 10시 퇴근", context([person("서율")]));
+  assert.equal(off.ok, true, off.spoken);
+  if (off.ok) assert.equal(off.spoken, "서율, 퇴근 완료");
+});
+
+test("되물은 뒤의 대답은 시각과 동작만 짧게 읽는다", () => {
+  const decision = interpretVoiceCommand("은제 팀", day);
+  assert.equal(decision.ok, true);
+  if (decision.ok) assert.equal(decision.confirmedSpoken, "튕김 완료");
 });

@@ -153,6 +153,7 @@ import {
 import {
   calculateEstablishmentCollection,
   getRecordCollectionHistory,
+  getCurrentBusinessDate,
   getRecordBusinessDate,
   buildEstablishmentAdditionalCollectUpdates,
   splitCollectionHistory,
@@ -1738,6 +1739,14 @@ export default function App() {
           inChoice: !!choice,
           choiceEstablishment: choice?.establishmentName,
           ongoingEstablishment: ongoing?.establishmentName,
+          ongoingStart: ongoing
+            ? format(
+                ongoing.startTime.toDate
+                  ? ongoing.startTime.toDate()
+                  : new Date(ongoing.startTime),
+                "HH:mm",
+              )
+            : undefined,
           off: Boolean(member.id && offStaffIds.includes(member.id)),
         };
       });
@@ -1842,6 +1851,10 @@ export default function App() {
     const voiceContext = {
       staff: voiceRoster,
       establishments: voiceEstablishments,
+      clock: {
+        now: format(new Date(), "HH:mm"),
+        isCurrentBusinessDay: selectedDate === getCurrentBusinessDate(),
+      },
     };
     const pending = voicePendingRef.current;
     let heard = transcripts;
@@ -1878,6 +1891,10 @@ export default function App() {
             return replyVoice(applied.spoken, true);
           }
           if (applied.ok === false) return replyVoice(applied.spoken);
+          if (!applied.confident) {
+            voicePendingRef.current = { kind: "confirm", decision: applied };
+            return replyVoice(applied.question, true);
+          }
           return executeVoiceDecision(applied);
         }
       }

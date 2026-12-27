@@ -5,6 +5,14 @@
  */
 
 import { pronunciationDistance, pronunciationSimilarity, pronounceKey } from "./voicePronounce";
+import {
+  checkFinishTime,
+  formatSpokenTime,
+  formatWorkLength,
+  resolveSpokenTime,
+  type SpokenTime,
+  type VoiceClock,
+} from "./voiceTime";
 
 export interface VoiceRosterPerson {
   name: string;
@@ -12,6 +20,8 @@ export interface VoiceRosterPerson {
   inChoice: boolean;
   choiceEstablishment?: string;
   ongoingEstablishment?: string;
+  /** 진행 중인 기록의 시작 시각 "HH:mm". 종료 시각을 맞춰 볼 때 쓴다. */
+  ongoingStart?: string;
   /** 오늘 퇴근 처리된 사람. 없으면 퇴근 전으로 본다. */
   off?: boolean;
 }
@@ -19,6 +29,8 @@ export interface VoiceRosterPerson {
 export interface VoiceContext {
   staff: VoiceRosterPerson[];
   establishments: string[];
+  /** 오전/오후 없이 말한 시각을 읽을 때 쓰는 지금 시각 */
+  clock?: VoiceClock;
 }
 
 type SpokenAction = "choice" | "cancel-choice" | "progress" | "bounce" | "finish" | "off" | "return";
@@ -41,13 +53,20 @@ export interface NameClarification {
   options: { name: string; speechName: string }[];
   action: SpokenAction;
   spokenStore: string;
-  time?: string;
+  time?: SpokenTime;
   before: { name: string; speechName: string }[];
   afterTokens: string[];
 }
 
 export type VoiceDecision =
-  | { ok: false; spoken: string; clarify?: NameClarification; score?: number }
+  | {
+      ok: false;
+      spoken: string;
+      clarify?: NameClarification;
+      score?: number;
+      /** 말한 시각이 시작 시각과 맞지 않아 저장하지 않은 경우 */
+      timeProblem?: boolean;
+    }
   | {
       ok: true;
       action: VoiceActionKind;
@@ -62,10 +81,14 @@ export type VoiceDecision =
       ongoingNames?: string[];
       waitingNames?: string[];
       spoken: string;
+      /** 되물은 뒤 "응"으로 저장했을 때의 짧은 대답. 이름과 가게는 질문에서 이미 읽었다. */
+      confirmedSpoken: string;
       /** 이름·가게·동작이 모두 정확히 맞으면 바로 저장한다. */
       confident: boolean;
       question: string;
       score?: number;
+      /** 근무시간이나 시각이 이상해서 되묻는 경우 */
+      timeProblem?: boolean;
     };
 
 const CHO = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
@@ -281,15 +304,19 @@ function interpretStructured(
   }
 
   const spaced = removeTrailingCompact(normalize(transcript), compactText.slice(-action.consumed));
-  const clock = extractTime(spaced);
+  const clock = extractTime(spaced, context);
   if (clock.error) return { ok: false, spoken: clock.error };
 
   const actionEstimated = !CANONICAL_ACTION_TAILS.has(actionTail);
   const tokens = splitPieces(clock.rest);
   if (tokens.length <= 1) {
-    const single = interpretSingle(action.action, compact(clock.rest), context, actionEstimated);
-    if (!single.ok || !clock.time) return single;
-    return { ...single, time: clock.time };
+    return interpretSingle(
+      action.action,
+      compact(clock.rest),
+      context,
+      actionEstimated,
+      clock.time,
+    );
   }
 
   const store = peelStore(tokens, context.establishments);
@@ -325,6 +352,7 @@ function interpretStructured(
     spokenStore,
     clock.time,
     actionEstimated || storeEstimated,
+    context.clock,
   );
 }
 
@@ -586,7 +614,7 @@ function tiedGluedPeople(
 }
 
 function interpretGlued(transcript: string, context: VoiceContext): VoiceDecision | null {
-  const clock = extractTime(normalize(transcript));
+  const clock = extractTime(normalize(transcript), context);
   if (clock.error) return { ok: false, spoken: clock.error };
   const chars = Array.from(compact(clock.rest)).filter(isHangulSyllable);
   if (chars.length < 2) return null;
@@ -635,10 +663,11 @@ function interpretGlued(transcript: string, context: VoiceContext): VoiceDecisio
     segmented.store?.name || "",
     clock.time,
     estimated,
+    context.clock,
   );
   if (decision.ok) return decision;
   if (!action && decision.spoken.includes("가게 이름")) {
-    return accept("choice", people, "", "초이스", clock.time, undefined, true);
+    return accept("choice", people, "", "초이스", clock.time?.time, undefined, true);
   }
   return null;
 }
@@ -791,6 +820,8 @@ export function interpretVoiceHearings(
   }
   if (unique.length === 0) return { ok: false, spoken: "다시 말해 주세요" };
   const decisions = unique.map((text) => interpretVoiceCommand(text, context));
+  // 시각이 이상해서 멈춘 말을, 시각만 다르게 들린 다른 후보로 저장하지 않는다.
+  if (decisions[0].timeProblem) return decisions[0];
   let best = decisions[0];
   let bestRank = hearingRank(best);
   for (let index = 1; index < decisions.length; index += 1) {
@@ -865,8 +896,8 @@ export function applyNameClarification(
     { person, speechName: chosen.speechName, score: 1 },
     ...after.people.map((item) => ({ ...item, score: 1 })),
   ];
-  const decision = decideGroup(pending.action, people, pending.spokenStore, pending.time, false);
-  if (decision.ok) return { ...decision, confident: true };
+  const decision = decideGroup(pending.action, people, pending.spokenStore, pending.time, false, context.clock);
+  if (decision.ok && !decision.timeProblem) return { ...decision, confident: true };
   return decision;
 }
 
@@ -875,6 +906,7 @@ function interpretSingle(
   remainder: string,
   context: VoiceContext,
   actionEstimated: boolean,
+  time: SpokenTime | undefined,
 ): VoiceDecision {
   if (!remainder) return { ok: false, spoken: "이름을 말하지 않았습니다. 다시 말해 주세요" };
 
@@ -901,6 +933,7 @@ function interpretSingle(
             ...pending,
             action,
             spokenStore: store?.status === "one" ? store.name : "",
+            time,
           },
         };
       }
@@ -933,8 +966,9 @@ function interpretSingle(
     action,
     [{ person, speechName, score: staffHit.hit.score }],
     spokenStore,
-    undefined,
+    time,
     actionEstimated || storeEstimated,
+    context.clock,
   );
 }
 
@@ -942,9 +976,11 @@ function decideGroup(
   action: SpokenAction,
   people: ResolvedPerson[],
   spokenStore: string,
-  time: string | undefined,
+  spokenTime: SpokenTime | undefined,
   estimated: boolean,
+  clock: VoiceClock | undefined,
 ): VoiceDecision {
+  const time = spokenTime?.time;
   const unique: ResolvedPerson[] = [];
   const seen = new Set<string>();
   for (const person of people) {
@@ -978,7 +1014,7 @@ function decideGroup(
         spoken: `${listWithTopic(missing.map((person) => person.speechName))} 초이스 상태가 아닙니다`,
       };
     }
-    return accept("cancel-choice", unique, "", "초이스 취소", time, undefined, estimated);
+    return accept("cancel-choice", unique, "", "초이스 취소", undefined, undefined, estimated);
   }
 
   if (action === "progress") {
@@ -1042,7 +1078,7 @@ function decideGroup(
         spoken: `${listWithTopic(missing.map((person) => person.speechName))} 진행 중이 아닙니다`,
       };
     }
-    return accept("finish", unique, "", "종료", time, undefined, estimated);
+    return acceptFinish(unique, spokenTime, estimated, clock);
   }
 
   if (action === "off") {
@@ -1053,7 +1089,7 @@ function decideGroup(
         spoken: `${listWithTopic(already.map((person) => person.speechName))} 이미 퇴근했습니다`,
       };
     }
-    return accept("off", unique, "", "퇴근", time, undefined, estimated);
+    return accept("off", unique, "", "퇴근", undefined, undefined, estimated);
   }
 
   if (action === "return") {
@@ -1064,7 +1100,7 @@ function decideGroup(
         spoken: `${listWithTopic(working.map((person) => person.speechName))} 퇴근 상태가 아닙니다`,
       };
     }
-    return accept("return", unique, "", "복귀", time, undefined, estimated);
+    return accept("return", unique, "", "복귀", undefined, undefined, estimated);
   }
 
   const inChoice = unique.filter((person) => person.person.inChoice);
@@ -1109,7 +1145,8 @@ function decideGroup(
     const stores = Array.from(
       new Set(ongoing.map((person) => person.person.ongoingEstablishment?.trim() || "").filter(Boolean)),
     );
-    return accept("bounce-ongoing", unique, stores.length === 1 ? stores[0] : "", "튕김", time, undefined, estimated);
+    // 진행 중이던 사람의 튕김은 그 기록의 시작 시각을 쓰므로 말한 시각을 읽어 주지 않는다.
+    return accept("bounce-ongoing", unique, stores.length === 1 ? stores[0] : "", "튕김", undefined, undefined, estimated);
   }
   return accept("bounce-new", unique, spokenStore, "튕김", time, undefined, estimated);
 }
@@ -1118,6 +1155,38 @@ interface ResolvedPerson {
   person: VoiceRosterPerson;
   speechName: string;
   score: number;
+}
+
+function acceptFinish(
+  people: ResolvedPerson[],
+  spokenTime: SpokenTime | undefined,
+  estimated: boolean,
+  clock: VoiceClock | undefined,
+): VoiceDecision {
+  const names = people.map((person) => person.speechName).join(", ");
+  const starts = people.flatMap((person) => person.person.ongoingStart || []);
+  const check = checkFinishTime(spokenTime, starts, clock);
+  if (check.status === "before-start") {
+    return {
+      ok: false,
+      timeProblem: true,
+      spoken: spokenTime
+        ? `${names} 시작이 ${formatSpokenTime(check.startTime)}입니다. 종료 시각을 다시 말해 주세요`
+        : `${names} 시작이 ${formatSpokenTime(check.startTime)}라 지금 시각으로 종료할 수 없습니다. 종료 시각을 말해 주세요`,
+    };
+  }
+  const decision = accept("finish", people, "", "종료", check.time, undefined, estimated);
+  if (check.status === "ok" || !decision.ok) return decision;
+  const when = check.time ? `${formatSpokenTime(check.time)} 종료` : "지금 종료";
+  return {
+    ...decision,
+    confident: false,
+    timeProblem: true,
+    question:
+      check.status === "too-long"
+        ? `${names}, ${when}하면 ${formatWorkLength(check.minutes)}입니다. 맞습니까?`
+        : `${names}, ${when}, 아직 안 된 시각입니다. 맞습니까?`,
+  };
 }
 
 function accept(
@@ -1131,9 +1200,10 @@ function accept(
 ): VoiceDecision {
   const speechNames = people.map((person) => person.speechName);
   const staffNames = people.map((person) => person.person.name);
+  const timedLabel = time ? `${formatSpokenTime(time)} ${label}` : label;
   const spoken = establishmentName
-    ? `${speechNames.join(", ")}, ${establishmentName}, ${label} 완료`
-    : `${speechNames.join(", ")}, ${label} 완료`;
+    ? `${speechNames.join(", ")}, ${establishmentName}, ${timedLabel} 완료`
+    : `${speechNames.join(", ")}, ${timedLabel} 완료`;
   const question = spoken.replace(/ 완료$/, " 맞습니까?");
   const nameEstimated = people.some((person) => person.score < 1);
   return {
@@ -1148,6 +1218,7 @@ function accept(
     ongoingNames: extra?.ongoingNames,
     waitingNames: extra?.waitingNames,
     spoken,
+    confirmedSpoken: `${timedLabel} 완료`,
     confident: !estimated && !nameEstimated,
     question,
     score: Math.round((estimated ? 40 : 80) + (people.reduce((sum, person) => sum + person.score, 0) / people.length) * 20),
@@ -1419,36 +1490,113 @@ function listWithTopic(names: string[]): string {
   return `${names.join(", ")}${topicParticle(last)}`;
 }
 
-function extractTime(text: string): { time?: string; rest: string; error?: string } {
-  const pattern =
-    /(오전|오후)?\s*(\d{1,2}|열두|열한|스물|스무|이십|십이|십일|열|십|아홉|여덟|일곱|여섯|다섯|네|세|두|한|구|팔|칠|육|오|사|삼|이|일)\s*시(?:\s*반|\s*(\d{1,2}|오십|사십|삼십|이십|십|쉰|마흔|서른|스물|스무|열|[가-힣]{1,3})\s*분)?/g;
-  const matches = Array.from(text.matchAll(pattern));
+const HOUR_WORDS =
+  "\\d{1,2}|열두|열한|스물|스무|이십|십이|십일|열|십|아홉|여덟|일곱|여섯|다섯|네|세|두|한|구|팔|칠|육|오|사|삼|이|일";
+const MINUTE_WORDS =
+  "\\d{1,2}|오십|사십|삼십|이십|십|쉰|마흔|서른|스물|스무|열|[가-힣]{1,3}";
+const PERIOD_WORDS = "오전|오후|한밤|밤|저녁|새벽|아침|점심|낮";
+const TIME_TAIL = "(?:\\s*(?:쯤|정도))?(?:에(?=\\s|$))?";
+
+interface TimeMatch {
+  index: number;
+  length: number;
+  period?: string;
+  hour: string;
+  minute?: string;
+  colon?: boolean;
+}
+
+function findTimes(text: string, context: VoiceContext): TimeMatch[] {
+  const found: TimeMatch[] = [];
+  // "밤 10시"의 '밤'은 시각이지만 "달밤 10시"의 '밤'은 가게 이름이다.
+  const readPeriod = (word: string | undefined, index: number) => {
+    if (!word) return undefined;
+    if (word === "오전" || word === "오후") return word;
+    const attached = index > 0 && !/\s/.test(text[index - 1]);
+    return attached || isKnownWord(word, context) ? undefined : word;
+  };
+  const push = (match: RegExpMatchArray, rest: Omit<TimeMatch, "index" | "length" | "period">) => {
+    const index = match.index || 0;
+    const period = readPeriod(match[1], index);
+    const skipped = match[1] && !period ? match[1].length : 0;
+    found.push({
+      ...rest,
+      period: period === "한밤" ? "밤" : period,
+      index: index + skipped,
+      length: match[0].length - skipped,
+    });
+  };
+
+  const colon = new RegExp(`(${PERIOD_WORDS})?\\s*(\\d{1,2}):(\\d{2})(?:\\s*분)?${TIME_TAIL}`, "g");
+  for (const match of text.matchAll(colon)) {
+    push(match, { hour: match[2], minute: match[3], colon: true });
+  }
+  const spokenHour = new RegExp(
+    `(${PERIOD_WORDS})?\\s*(${HOUR_WORDS})\\s*시(?:\\s*반|\\s*(${MINUTE_WORDS})\\s*분)?${TIME_TAIL}`,
+    "g",
+  );
+  for (const match of text.matchAll(spokenHour)) {
+    push(match, { hour: match[2], minute: match[0].includes("반") ? "반" : match[3] });
+  }
+  const named = new RegExp(
+    `(^|\\s)(자정|정오)(?:\\s*(${MINUTE_WORDS})\\s*분)?${TIME_TAIL}(?=\\s|$)`,
+    "g",
+  );
+  for (const match of text.matchAll(named)) {
+    if (isKnownWord(match[2], context)) continue;
+    found.push({
+      index: (match.index || 0) + match[1].length,
+      length: match[0].length - match[1].length,
+      period: match[2] === "자정" ? "밤" : "낮",
+      hour: "12",
+      minute: match[3],
+    });
+  }
+  return found;
+}
+
+function isKnownWord(word: string, context: VoiceContext): boolean {
+  return (
+    context.establishments.some((name) => compact(name) === word) ||
+    context.staff.some((person) => person.aliases.some((alias) => compact(alias) === word))
+  );
+}
+
+function extractTime(
+  text: string,
+  context: VoiceContext,
+): { time?: SpokenTime; rest: string; error?: string } {
+  const matches = findTimes(text, context);
   if (matches.length > 1) {
     return { rest: text, error: "시각이 여러 번입니다. 다시 말해 주세요" };
   }
   if (matches.length === 0) return { rest: text };
   const match = matches[0];
-  const parsed = toClock(match[1], match[2], match[0].includes("반") ? "반" : match[3]);
+  const parsed = toSpokenTime(match, context.clock);
   if (!parsed) return { rest: text, error: "시각을 알아듣지 못했습니다. 다시 말해 주세요" };
-  const rest = `${text.slice(0, match.index)} ${text.slice((match.index || 0) + match[0].length)}`
+  const rest = `${text.slice(0, match.index)} ${text.slice(match.index + match.length)}`
     .replace(/\s+/g, " ")
     .trim();
   return { time: parsed, rest };
 }
 
-function toClock(meridiem: string | undefined, hourRaw: string, minuteRaw: string | undefined): string | null {
-  let hour = parseKoreanNumber(hourRaw);
+function toSpokenTime(match: TimeMatch, clock: VoiceClock | undefined): SpokenTime | null {
+  const hour = parseKoreanNumber(match.hour);
   if (hour == null) return null;
   let minute = 0;
-  if (minuteRaw) {
-    const parsedMinute = minuteRaw === "반" ? 30 : parseKoreanNumber(minuteRaw);
+  if (match.minute) {
+    const parsedMinute = match.minute === "반" ? 30 : parseKoreanNumber(match.minute);
     if (parsedMinute == null) return null;
     minute = parsedMinute;
   }
-  if (meridiem === "오후" && hour < 12) hour += 12;
-  if (meridiem === "오전" && hour === 12) hour = 0;
-  if (hour > 23 || minute > 59) return null;
-  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  return resolveSpokenTime({
+    meridiem: match.period,
+    hour,
+    minute,
+    // "02:40"처럼 앞에 0이 붙으면 24시간제로 적힌 시각이다.
+    is24Hour: !match.period && match.hour.length === 2 && match.hour.startsWith("0"),
+    clock,
+  });
 }
 
 function parseKoreanNumber(raw: string): number | null {
