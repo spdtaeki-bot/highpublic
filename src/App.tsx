@@ -140,14 +140,13 @@ import { CollectionRoundBadges } from "./components/CollectionRoundBadges";
 import { SearchField } from "./components/SearchField";
 import { ChoiceSetupModal } from "./components/ChoiceSetupModal";
 import { ChoiceActionModal } from "./components/ChoiceActionModal";
-import { VoiceCommandButton } from "./components/VoiceCommandButton";
+import { VoiceCommandButton, type VoiceReply } from "./components/VoiceCommandButton";
 import {
   applyNameClarification,
   classifyVoiceReplies,
   isSpokenEcho,
   collectVoiceAliases,
   interpretVoiceHearings,
-  speakKorean,
   type NameClarification,
   type VoiceDecision,
   type VoiceRosterPerson,
@@ -2135,12 +2134,18 @@ export default function App() {
         isOngoingRecord(record),
     );
 
-  const replyVoice = async (message: string, listenAgain = false) => {
-    await speakKorean(message);
-    return { message, listenAgain };
-  };
+  const replyVoice = (message: string, listenAgain = false, speech = message): VoiceReply => ({
+    message,
+    listenAgain,
+    speech,
+  });
 
-  const executeVoiceDecision = async (decision: Extract<VoiceDecision, { ok: true }>) => {
+  const executeVoiceDecision = async (
+    decision: Extract<VoiceDecision, { ok: true }>,
+    showProgress: (text: string) => void,
+    /** 방금 되묻고 "응"을 들은 명령. 이름과 가게를 이미 읽었으므로 결과만 짧게 읽는다. */
+    confirmed = false,
+  ): Promise<VoiceReply> => {
     if (
       (decision.action === "choice" ||
         decision.action === "progress-direct" ||
@@ -2156,6 +2161,7 @@ export default function App() {
     if (names.some((name) => choiceWriteLockRef.current.has(name))) {
       return replyVoice("이전 요청을 처리하는 중입니다. 다시 말해 주세요");
     }
+    showProgress(decision.spoken.replace(/ 완료$/, " 저장 중"));
     try {
       if (decision.action === "choice") {
         await commitChoice(names, decision.establishmentName, now);
@@ -2218,7 +2224,11 @@ export default function App() {
           failed.length === names.length ? "저장 실패" : `${failed.join(", ")} 저장 실패. 나머지는 완료`,
         );
       }
-      return replyVoice(decision.spoken);
+      return replyVoice(
+        decision.spoken,
+        false,
+        confirmed ? decision.confirmedSpoken : decision.spoken,
+      );
     } catch (error) {
       const busy =
         error instanceof Error && error.message === CHOICE_ACTION_BUSY_MESSAGE;
@@ -2228,7 +2238,17 @@ export default function App() {
     }
   };
 
-  const handleVoiceTranscript = async (transcripts: string[]) => {
+  const handleVoiceTranscript = async (
+    transcripts: string[],
+    showProgress: (text: string) => void,
+  ): Promise<VoiceReply> => {
+    // 오프라인에서는 저장이 끝나지 않는다. 계속 "저장 중"으로 멈춰 있지 않게 한다.
+    const execute = async (
+      decision: Extract<VoiceDecision, { ok: true }>,
+      confirmed = false,
+    ): Promise<VoiceReply> =>
+      (await withTimeout(executeVoiceDecision(decision, showProgress, confirmed), 15000)) ??
+      replyVoice("아직 저장되지 않았습니다. 연결을 확인해 주세요");
     const voiceContext = {
       staff: voiceRoster,
       establishments: voiceEstablishments,
@@ -2245,18 +2265,19 @@ export default function App() {
       if (!last || Date.now() - last.at > VOICE_UNDO_WINDOW_MS) {
         return replyVoice("되돌릴 작업이 없습니다");
       }
+      showProgress("되돌리는 중");
       return replyVoice(await undoLastAction());
     }
     if (pending) {
       const prompt = pending.kind === "confirm" ? pending.decision.question : pending.clarify.question;
       const usable = transcripts.filter((text) => !isSpokenEcho(text, prompt));
       if (usable.length === 0) {
-        return { message: prompt, listenAgain: true };
+        return replyVoice(prompt, true, "");
       }
       const reply = classifyVoiceReplies(usable);
       if (pending.kind === "confirm" && reply === "yes") {
         voicePendingRef.current = null;
-        return executeVoiceDecision(pending.decision);
+        return execute(pending.decision, true);
       }
       if (reply === "no") {
         voicePendingRef.current = null;
@@ -2284,7 +2305,7 @@ export default function App() {
             voicePendingRef.current = { kind: "confirm", decision: applied };
             return replyVoice(applied.question, true);
           }
-          return executeVoiceDecision(applied);
+          return execute(applied);
         }
       }
       const next = interpretVoiceHearings(usable, voiceContext);
@@ -2310,7 +2331,7 @@ export default function App() {
       return replyVoice(decision.question, true);
     }
     if (!decision.ok) return replyVoice(decision.spoken);
-    return executeVoiceDecision(decision);
+    return execute(decision);
   };
 
   const handleProgressFromChoice = async (

@@ -243,23 +243,49 @@ export const VOICE_CAPTION_RESULT_MS = 4000;
 /** 맞습니까, 이름 고르기 대기가 이 시간이 지나면 안내와 함께 끝난다. */
 export const VOICE_CAPTION_WAITING_MS = 12000;
 
+/** 안내를 읽는 빠르기. 알아듣기 쉬운 범위에서 조금 빠르게 읽는다. */
+const SPEECH_RATE = 1.15;
+
+/**
+ * 말이 끝났다는 신호 뒤에 다시 듣기까지 기다릴 시간.
+ * 실제로 읽은 시간이 글자 수에 맞으면 잔향만 피하고 바로 듣는다.
+ * 신호가 너무 일찍 온 기기에서는 아직 소리가 나고 있을 수 있어 예상 시간만큼 기다린다.
+ */
+export function speechTailWait(input: { started: boolean; elapsedMs: number; chars: number }): number {
+  const { started, elapsedMs, chars } = input;
+  if (started && elapsedMs >= chars * 60) return 200;
+  const expectedMs = Math.min(6500, Math.max(800, chars * 150));
+  return Math.max(0, expectedMs - elapsedMs) + 400;
+}
+
+/** 다 읽고, 마이크가 그 소리를 듣지 않을 만큼 지난 뒤 끝난다. */
 export function speakKorean(text: string): Promise<void> {
   if (typeof window === "undefined" || !window.speechSynthesis || !text.trim()) {
     return Promise.resolve();
   }
+  // 쉼표에서 쉬는 시간이 길어 소리로 읽을 때는 뺀다.
+  const spoken = text.replace(/[,·]\s*/g, " ");
   return new Promise((resolve) => {
     let settled = false;
-    const started = Date.now();
-    const minMs = Math.min(6500, Math.max(800, Array.from(text).length * 150));
+    let startedAt = 0;
+    const requestedAt = Date.now();
     const finish = () => {
       if (settled) return;
       settled = true;
       window.clearInterval(keepAlive);
-      const elapsed = Date.now() - started;
-      window.setTimeout(resolve, Math.max(0, minMs - elapsed) + 400);
+      const wait = speechTailWait({
+        started: startedAt > 0,
+        elapsedMs: Date.now() - (startedAt || requestedAt),
+        chars: Array.from(spoken.replace(/\s/g, "")).length,
+      });
+      window.setTimeout(resolve, wait);
     };
-    const utterance = new SpeechSynthesisUtterance(text);
+    const utterance = new SpeechSynthesisUtterance(spoken);
     utterance.lang = "ko-KR";
+    utterance.rate = SPEECH_RATE;
+    utterance.onstart = () => {
+      startedAt = Date.now();
+    };
     utterance.onend = finish;
     utterance.onerror = finish;
     const keepAlive = window.setInterval(() => {
@@ -269,6 +295,10 @@ export function speakKorean(text: string): Promise<void> {
     window.setTimeout(() => window.speechSynthesis.speak(utterance), 40);
     window.setTimeout(finish, 8000);
   });
+}
+
+export function stopSpeaking() {
+  if (typeof window !== "undefined") window.speechSynthesis?.cancel();
 }
 
 export function isSpeechRecognitionSupported(): boolean {
@@ -807,6 +837,21 @@ export function isSpokenEcho(heard: string, prompt: string): boolean {
   if (!question) return false;
   if (key === question) return true;
   return hangulCount(key) >= 4 && pronunciationSimilarity(key, question) >= 0.8;
+}
+
+const REPLY_ENDINGS = /(완료|실패|습니다|주세요)$/;
+
+/**
+ * 앱이 방금 읽은 결과 안내를 마이크가 다시 들은 것인지.
+ * 안내 전체이거나 안내의 끝부분일 때만 버린다. 같은 명령을 다시 말한 "박선아 종료"는
+ * 안내 끝말이 없으므로 그대로 명령으로 남는다.
+ */
+export function isReplyEcho(heard: string, reply: string): boolean {
+  const key = replyKey(heard);
+  const spoken = replyKey(reply);
+  if (!key || !spoken || !REPLY_ENDINGS.test(key)) return false;
+  if (spoken.endsWith(key)) return true;
+  return hangulCount(key) >= 4 && pronunciationSimilarity(key, spoken) >= 0.8;
 }
 
 export function interpretVoiceHearings(

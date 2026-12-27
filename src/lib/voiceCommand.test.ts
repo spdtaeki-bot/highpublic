@@ -13,6 +13,8 @@ import {
   VOICE_CAPTION_WAITING_MS,
   type VoiceContext,
   type VoiceRosterPerson,
+  isReplyEcho,
+  speechTailWait,
 } from "./voiceCommand.ts";
 
 function person(
@@ -955,4 +957,30 @@ test("되물은 뒤의 대답은 시각과 동작만 짧게 읽는다", () => {
   const decision = interpretVoiceCommand("은제 팀", day);
   assert.equal(decision.ok, true);
   if (decision.ok) assert.equal(decision.confirmedSpoken, "튕김 완료");
+});
+
+test("앱이 읽은 결과 안내는 명령으로 듣지 않는다", () => {
+  const reply = "박선아, 밤 10시 40분 종료 완료";
+  for (const heard of [reply, "박선아 밤 10시 40분 종료 완료", "종료 완료", "완료"]) {
+    assert.equal(isReplyEcho(heard, reply), true, heard);
+  }
+  assert.equal(isReplyEcho("다시 말해 주세요", "가게 이름을 다시 말해 주세요"), true);
+  assert.equal(isReplyEcho("저장 실패", "저장 실패"), true);
+  assert.equal(isReplyEcho("박선아 되돌렸습니다", "박선아 되돌렸습니다"), true);
+});
+
+test("안내 직후에 같은 명령을 다시 말해도 버리지 않는다", () => {
+  assert.equal(isReplyEcho("박선아 종료", "박선아 종료 완료"), false);
+  assert.equal(isReplyEcho("박선아 밤 10시 40분 종료", "박선아, 밤 10시 40분 종료 완료"), false);
+  assert.equal(isReplyEcho("방금 거 취소", "박선아 종료 완료"), false);
+  assert.equal(isReplyEcho("김태강 홍콩 초이스", "박선아 홍콩 초이스 완료"), false);
+  assert.equal(isReplyEcho("", "완료"), false);
+});
+
+test("다 읽었으면 바로 듣고, 끝 신호가 너무 빠르면 예상 시간만큼 기다린다", () => {
+  assert.equal(speechTailWait({ started: true, elapsedMs: 1200, chars: 12 }), 200);
+  // 12자는 약 1.8초로 보고 남은 시간에 여유를 더한다.
+  assert.equal(speechTailWait({ started: true, elapsedMs: 100, chars: 12 }), 2100);
+  assert.equal(speechTailWait({ started: false, elapsedMs: 1200, chars: 12 }), 1000);
+  assert.equal(speechTailWait({ started: false, elapsedMs: 8000, chars: 60 }), 400);
 });

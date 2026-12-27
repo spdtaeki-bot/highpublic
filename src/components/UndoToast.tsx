@@ -38,7 +38,7 @@ export function UndoToast({
       className={cn(
         "fixed left-3 right-[6.75rem] z-[85] flex min-h-14 items-center gap-2 rounded-2xl bg-stone-950/95 py-1.5 pl-4 pr-1.5 text-white shadow-2xl ring-1 ring-white/20 sm:left-1/2 sm:right-auto sm:w-[26rem] sm:-translate-x-1/2",
         raised
-          ? "bottom-[calc(12.5rem+env(safe-area-inset-bottom))] sm:bottom-40"
+          ? "bottom-[calc(13.5rem+env(safe-area-inset-bottom))] sm:bottom-40"
           : "bottom-[calc(5rem+env(safe-area-inset-bottom))] sm:bottom-24",
       )}
     >
