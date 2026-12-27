@@ -3,23 +3,31 @@ import { motion, AnimatePresence } from "motion/react";
 import { Plus, Clock, Store, Users, Check, Sparkles, X } from "lucide-react";
 import { format } from "date-fns";
 import { formatStaffNameComponents, cn } from "../lib/utils";
+import { focusWithoutKeyboard } from "../lib/touch";
+import { EstablishmentPicker } from "./EstablishmentPicker";
 
 interface ChoiceSetupModalProps {
   isOpen: boolean;
   onClose: () => void;
   staffNames: string[];
   establishments: (string | { name: string })[];
+  /** 오늘 쓴 가게, 최근 순 */
+  recentEstablishments?: string[];
   onConfirm: (establishmentName: string, choiceTime: string) => void | Promise<void>;
 }
+
+const NO_RECENT: string[] = [];
 
 export function ChoiceSetupModal({
   isOpen,
   onClose,
   staffNames,
   establishments,
+  recentEstablishments = NO_RECENT,
   onConfirm,
 }: ChoiceSetupModalProps) {
   const [establishmentName, setEstablishmentName] = useState("");
+  const [query, setQuery] = useState("");
   const [choiceTime, setChoiceTime] = useState(() => format(new Date(), "HH:mm"));
   const [isSubmitting, setIsSubmitting] = useState(false);
   const submittingRef = useRef(false);
@@ -33,15 +41,6 @@ export function ChoiceSetupModal({
     return Array.from(new Set(names.filter(Boolean)));
   }, [establishments]);
 
-  // Filter suggestions
-  const filteredEstablishments = useMemo(() => {
-    const term = establishmentName.trim().toLowerCase();
-    if (!term) return establishmentList.slice(0, 10);
-    return establishmentList
-      .filter((name) => name.toLowerCase().includes(term))
-      .slice(0, 10);
-  }, [establishmentList, establishmentName]);
-
   useEffect(() => {
     if (!isOpen) {
       timeTouchedRef.current = false;
@@ -53,10 +52,11 @@ export function ChoiceSetupModal({
       setChoiceTime(format(new Date(), "HH:mm"));
     }
     setEstablishmentName("");
+    setQuery("");
     setError(null);
     setIsSubmitting(false);
     const focusTimer = setTimeout(() => {
-      inputRef.current?.focus();
+      focusWithoutKeyboard(inputRef.current);
     }, 100);
     return () => clearTimeout(focusTimer);
   }, [isOpen]);
@@ -69,7 +69,7 @@ export function ChoiceSetupModal({
     const trimmedEst = establishmentName.trim();
     if (!trimmedEst) {
       setError("가게명을 입력해주세요.");
-      inputRef.current?.focus();
+      focusWithoutKeyboard(inputRef.current);
       return;
     }
 
@@ -125,7 +125,7 @@ export function ChoiceSetupModal({
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.95, y: 15 }}
         onClick={(e) => e.stopPropagation()}
-        className="relative z-10 w-full max-w-md bg-white rounded-3xl shadow-2xl overflow-hidden border border-purple-100"
+        className="relative z-10 w-full max-w-md max-h-[94dvh] flex flex-col bg-white rounded-3xl shadow-2xl overflow-hidden border border-purple-100"
       >
         {/* Header */}
         <div className="p-5 border-b border-purple-100/60 bg-gradient-to-r from-purple-900 via-indigo-900 to-stone-900 text-white flex items-center justify-between">
@@ -154,7 +154,7 @@ export function ChoiceSetupModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 space-y-4">
+        <form onSubmit={handleSubmit} className="p-4 sm:p-5 space-y-3.5 sm:space-y-4 overflow-y-auto">
           {/* Selected Staff Pill List */}
           <div className="space-y-1.5">
             <label className="text-[11px] font-black text-stone-500 uppercase tracking-wider flex items-center gap-1">
@@ -198,14 +198,20 @@ export function ChoiceSetupModal({
                 ref={inputRef}
                 type="text"
                 value={establishmentName}
-                onChange={(e) => setEstablishmentName(e.target.value)}
-                placeholder="가게 이름을 입력하거나 아래에서 선택하세요..."
+                onChange={(e) => {
+                  setEstablishmentName(e.target.value);
+                  setQuery(e.target.value);
+                }}
+                placeholder="아래에서 고르거나 이름을 입력하세요"
                 className="w-full bg-stone-50 border border-stone-200 rounded-2xl pl-3.5 pr-8 py-3 text-sm font-black text-stone-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-purple-600/30 focus:border-purple-600 transition-all placeholder:text-stone-400"
               />
               {establishmentName && (
                 <button
                   type="button"
-                  onClick={() => setEstablishmentName("")}
+                  onClick={() => {
+                    setEstablishmentName("");
+                    setQuery("");
+                  }}
                   className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-stone-400 hover:text-stone-600 rounded-full"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -213,32 +219,18 @@ export function ChoiceSetupModal({
               )}
             </div>
 
-            {/* Quick Suggestions */}
-            {filteredEstablishments.length > 0 && (
-              <div className="flex flex-wrap justify-end gap-1 pt-1 max-h-24 overflow-y-auto">
-                {filteredEstablishments.map((est) => (
-                  <button
-                    key={est}
-                    type="button"
-                    onClick={() => {
-                      setEstablishmentName(est);
-                      inputRef.current?.blur();
-                      if (document.activeElement instanceof HTMLElement) {
-                        document.activeElement.blur();
-                      }
-                    }}
-                    className={cn(
-                      "px-2 py-1 rounded-lg text-[11px] font-extrabold border transition-all cursor-pointer",
-                      establishmentName === est
-                        ? "bg-purple-600 text-white border-purple-600 shadow-xs"
-                        : "bg-stone-50 text-stone-600 border-stone-200 hover:bg-purple-50 hover:text-purple-700 hover:border-purple-200",
-                    )}
-                  >
-                    {est}
-                  </button>
-                ))}
-              </div>
-            )}
+            <EstablishmentPicker
+              names={establishmentList}
+              recent={recentEstablishments}
+              query={query}
+              selected={establishmentName}
+              tone="purple"
+              onSelect={(name) => {
+                setEstablishmentName(name);
+                setQuery("");
+                setError(null);
+              }}
+            />
           </div>
 
           {/* Choice Time Input */}
