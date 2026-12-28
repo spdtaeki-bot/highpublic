@@ -5645,7 +5645,6 @@ export default function App() {
                     }}
                     staffNames={choiceModalStaff}
                     establishments={establishments}
-                    recentEstablishments={todayEstablishments}
                     onConfirm={handleConfirmChoiceModal}
                   />
                 )}

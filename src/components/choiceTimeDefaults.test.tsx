@@ -212,6 +212,45 @@ test("진행 완료는 확인이 끝나기 전에 다시 눌러도 한 번만 �
   }
 });
 
+test("초이스 설정은 가게를 작은 칩으로 고르고 오늘 간 가게 목록을 쓰지 않는다", async () => {
+  const restore = freezeNow(NOW);
+  let view: { host: HTMLElement; unmount: () => Promise<void> } | undefined;
+  try {
+    view = await render(
+      <ChoiceSetupModal
+        isOpen
+        onClose={() => {}}
+        staffNames={["하퍼"]}
+        establishments={["미술관", "갤러리", "리치"]}
+        onConfirm={() => {}}
+      />,
+    );
+    const input = view.host.querySelector<HTMLInputElement>('input[type="text"]');
+    assert.ok(input);
+    assert.equal(input.placeholder, "가게 이름을 입력하거나 아래에서 선택하세요...");
+    assert.equal(view.host.textContent?.includes("오늘 간 가게"), false);
+    assert.equal(view.host.textContent?.includes("다른 가게"), false);
+
+    const chip = buttonByText(view.host, "갤러리");
+    await act(async () => {
+      chip.click();
+    });
+    assert.equal(input.value, "갤러리");
+
+    await act(async () => {
+      setInputValue(input, "미");
+    });
+    assert.ok(buttonByText(view.host, "미술관"));
+    assert.equal(
+      [...view.host.querySelectorAll("button")].some((node) => node.textContent === "갤러리"),
+      false,
+    );
+  } finally {
+    await view?.unmount();
+    restore();
+  }
+});
+
 test("초이스 시작은 확인이 끝나기 전에 다시 눌러도 한 번만 전달한다", async () => {
   const restore = freezeNow(NOW);
   let calls = 0;
