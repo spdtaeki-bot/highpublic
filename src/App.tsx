@@ -662,7 +662,6 @@ export default function App() {
   const [queueSave] = useState(() => createSaveQueue(() => navigator.onLine === false));
   const actionSeqRef = useRef(0);
   const finishingIdsRef = useRef(new Set<string>());
-  const progressedAtRef = useRef(new Map<string, number>());
   const lastActionRef = useRef<LastAction | null>(null);
   const [undoToast, setUndoToast] = useState<UndoToastState | null>(null);
   const voicePendingRef = useRef<
@@ -1848,8 +1847,6 @@ export default function App() {
         };
       });
       setPendingOps((current) => [...current, ...ops]);
-      const pressedAt = Date.now();
-      clockedStaffNames.forEach((name) => progressedAtRef.current.set(name, pressedAt));
       const rollback = beginChoiceEdit(staffNames, dateAtAction, (current) =>
         applyChoiceRemoval(current, staffNames),
       );
@@ -2495,12 +2492,6 @@ export default function App() {
     const { saved, failed } = await saving;
     alertRolledBack("종료를", failed);
     return { saved: Array.from(saved.keys()), failed: Array.from(failed.keys()) };
-  };
-
-  /** 카드의 종료 버튼. 진행을 두 번 누른 손가락이 바로 종료까지 누르는 것을 막는다. */
-  const handleFinishFromCard = (staffName: string) => {
-    if (Date.now() - (progressedAtRef.current.get(staffName) ?? 0) < 1500) return;
-    void handleFinishMultiple([staffName]);
   };
 
   const handleGroupCapture = async (groupTitle: string, staffNames: string[]) => {
@@ -4608,7 +4599,6 @@ export default function App() {
                                     const isWaiting =
                                       !isFinished && !ongoingRecord && !isChoice;
 
-                                    const selecting = multiSelected.length > 0;
                                     let durationText = "";
                                     let startStr = "";
                                     if (isOngoing && ongoingRecord) {
@@ -4723,7 +4713,6 @@ export default function App() {
                                           onMultiClick(s.name, isFinished);
                                         }}
                                         onKeyDown={(e) => {
-                                          if (e.target !== e.currentTarget) return;
                                           if (e.key === "Enter" || e.key === " ") {
                                             e.preventDefault();
                                             onMultiClick(s.name, isFinished);
@@ -4885,22 +4874,6 @@ export default function App() {
                                                     {durationText}
                                                   </span>
                                                 </div>
-                                                <button
-                                                  type="button"
-                                                  onPointerDown={(e) => e.stopPropagation()}
-                                                  onClick={(e) => {
-                                                    e.preventDefault();
-                                                    e.stopPropagation();
-                                                    handleFinishFromCard(s.name);
-                                                  }}
-                                                  className={cn(
-                                                    "mt-1.5 flex h-11 w-full cursor-pointer items-center justify-center rounded-lg bg-red-600 text-base font-black leading-none text-white shadow-xs transition-all hover:bg-red-700 active:scale-95 sm:h-8 sm:text-sm",
-                                                    selecting && "pointer-events-none opacity-40",
-                                                  )}
-                                                  title="현시간부로 종료"
-                                                >
-                                                  종료
-                                                </button>
                                               </div>
                                             )}
                                             {isChoice && activeChoice && (
@@ -4915,34 +4888,27 @@ export default function App() {
                                                   <span>초이스</span>
                                                   <span className="font-mono">{activeChoice.choiceTime}</span>
                                                 </div>
-                                                <div
-                                                  className={cn(
-                                                    "flex w-full flex-col gap-2.5 pt-0.5 sm:flex-row sm:gap-1",
-                                                    selecting && "pointer-events-none opacity-40",
-                                                  )}
-                                                >
+                                                <div className="flex items-center gap-1 w-full pt-0.5">
                                                   <button
                                                     type="button"
-                                                    onPointerDown={(e) => e.stopPropagation()}
                                                     onClick={(e) => {
                                                       e.preventDefault();
                                                       e.stopPropagation();
                                                       handleProgressFromChoice(s.name, activeChoice);
                                                     }}
-                                                    className="h-11 w-full sm:h-auto sm:w-auto sm:flex-1 sm:py-1.5 px-0.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-base sm:text-[11px] rounded-lg shadow-xs transition-all cursor-pointer flex items-center justify-center leading-none tracking-tight"
+                                                    className="flex-1 py-1 sm:py-1.5 px-0.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-[10px] sm:text-[11px] rounded-lg shadow-xs transition-all cursor-pointer flex items-center justify-center leading-none tracking-tight"
                                                     title="초이스 보던 가게에 현시간부로 진행 기록"
                                                   >
                                                     진행
                                                   </button>
                                                   <button
                                                     type="button"
-                                                    onPointerDown={(e) => e.stopPropagation()}
                                                     onClick={(e) => {
                                                       e.preventDefault();
                                                       e.stopPropagation();
                                                       handleBounceFromChoice(s.name, activeChoice);
                                                     }}
-                                                    className="h-8 w-full sm:h-auto sm:w-auto sm:flex-1 sm:py-1.5 px-0.5 bg-white hover:bg-rose-50 border border-rose-500 text-rose-700 sm:border-0 sm:bg-rose-600 sm:hover:bg-rose-700 sm:text-white active:scale-95 font-black text-[13px] sm:text-[11px] rounded-lg shadow-xs transition-all cursor-pointer flex items-center justify-center leading-none tracking-tight"
+                                                    className="flex-1 py-1 sm:py-1.5 px-0.5 bg-rose-600 hover:bg-rose-700 active:scale-95 text-white font-black text-[10px] sm:text-[11px] rounded-lg shadow-xs transition-all cursor-pointer flex items-center justify-center leading-none tracking-tight"
                                                     title="현시간부로 튕김 처리 후 대기 상태로 복귀"
                                                   >
                                                     튕김
@@ -4978,24 +4944,22 @@ export default function App() {
                                             </span>
                                           )}
                                         </div>
-                                        <div className="pointer-events-none mt-1.5 flex w-full flex-wrap items-center justify-center gap-0.5">
-                                          <div
-                                            className="flex items-center gap-0.5"
-                                            title={`당일 초이스율 ${staffChoiceRate ?? "-"}% · 연장율 ${staffExtensionRate ?? "-"}%`}
-                                          >
-                                            <span className="px-1 py-0.5 rounded bg-rose-100 border border-rose-200 text-[8px] sm:text-[9px] leading-none font-black text-rose-700 shadow-2xs whitespace-nowrap">
-                                              초 {staffChoiceRate !== null ? `${staffChoiceRate}%` : "-"}
-                                            </span>
-                                            <span className="px-1 py-0.5 rounded bg-indigo-100 border border-indigo-200 text-[8px] sm:text-[9px] leading-none font-black text-indigo-700 shadow-2xs whitespace-nowrap">
-                                              연 {staffExtensionRate !== null ? `${staffExtensionRate}%` : "-"}
-                                            </span>
-                                          </div>
-                                          <div
-                                            className="px-1 py-0.5 rounded-md bg-stone-800 text-white text-[9px] sm:text-[10px] leading-none font-black shadow-2xs whitespace-nowrap"
-                                            title={`당일 현재까지 총 ${staffTotalUnitsText}개`}
-                                          >
-                                            {staffTotalUnitsText}개
-                                          </div>
+                                        <div
+                                          className="absolute bottom-1 left-1 z-10 flex flex-col items-start gap-0.5 pointer-events-none"
+                                          title={`당일 초이스율 ${staffChoiceRate ?? "-"}% · 연장율 ${staffExtensionRate ?? "-"}%`}
+                                        >
+                                          <span className="px-1 py-0.5 rounded bg-rose-100 border border-rose-200 text-[8px] sm:text-[9px] leading-none font-black text-rose-700 shadow-2xs whitespace-nowrap">
+                                            초 {staffChoiceRate !== null ? `${staffChoiceRate}%` : "-"}
+                                          </span>
+                                          <span className="px-1 py-0.5 rounded bg-indigo-100 border border-indigo-200 text-[8px] sm:text-[9px] leading-none font-black text-indigo-700 shadow-2xs whitespace-nowrap">
+                                            연 {staffExtensionRate !== null ? `${staffExtensionRate}%` : "-"}
+                                          </span>
+                                        </div>
+                                        <div
+                                          className="absolute bottom-1 right-1 z-10 px-1 py-0.5 rounded-md bg-stone-800 text-white text-[9px] sm:text-[10px] leading-none font-black shadow-2xs pointer-events-none whitespace-nowrap"
+                                          title={`당일 현재까지 총 ${staffTotalUnitsText}개`}
+                                        >
+                                          {staffTotalUnitsText}개
                                         </div>
                                       </div>
                                     );
@@ -7537,11 +7501,11 @@ function useMultiSelect(
 
     return (
       <div
-        className="fixed bottom-20 sm:bottom-24 left-1/2 -translate-x-1/2 bg-stone-900/95 backdrop-blur-md border border-stone-700 text-white px-2.5 sm:px-4 py-2.5 rounded-2xl shadow-2xl grid grid-cols-4 gap-2 sm:flex sm:items-center z-[9999] animate-in slide-in-from-bottom-5 fade-in duration-200 w-[calc(100vw-1rem)] sm:w-auto sm:max-w-[98vw]"
+        className="fixed bottom-20 sm:bottom-24 left-1/2 -translate-x-1/2 bg-stone-900/95 backdrop-blur-md border border-stone-700 text-white px-2 sm:px-4 py-1.5 sm:py-2.5 rounded-2xl shadow-2xl flex items-center gap-1 sm:gap-2 z-[9999] animate-in slide-in-from-bottom-5 fade-in duration-200 max-w-[98vw]"
         onContextMenu={(e) => e.preventDefault()}
         style={{ WebkitTouchCallout: "none", WebkitUserSelect: "none" }}
       >
-        <div className="order-4 flex items-center justify-center font-black whitespace-nowrap text-base sm:order-none sm:text-xs sm:pl-1 sm:pr-0.5 text-stone-200 shrink-0">
+        <div className="font-black whitespace-nowrap text-[11px] sm:text-xs pl-1 pr-0.5 text-stone-200 shrink-0">
           <span className="hidden sm:inline">{multiSelected.length}명 선택됨</span>
           <span className="sm:hidden">{multiSelected.length}명</span>
         </div>
@@ -7557,7 +7521,7 @@ function useMultiSelect(
                 }
                 clearSelection();
               }}
-              className="order-3 flex h-12 items-center justify-center break-keep sm:order-2 bg-purple-700 hover:bg-purple-800 ring-1 ring-purple-400/50 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] leading-tight sm:text-xs sm:whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer gap-1"
+              className="order-2 bg-purple-700 hover:bg-purple-800 ring-1 ring-purple-400/50 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1"
               title="초이스 취소 (대기 상태로 복귀)"
             >
               <RotateCcw className="w-3 h-3 text-purple-200 hidden sm:inline" />
@@ -7572,7 +7536,7 @@ function useMultiSelect(
                 }
                 clearSelection();
               }}
-              className="order-3 flex h-12 items-center justify-center sm:order-2 bg-purple-600 hover:bg-purple-700 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1"
+              className="order-2 bg-purple-600 hover:bg-purple-700 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1"
               title="초이스 등록"
             >
               <Sparkles className="w-3 h-3 text-purple-200 hidden sm:inline" />
@@ -7589,7 +7553,7 @@ function useMultiSelect(
               void onProgress(multiSelected);
               clearSelection();
             }}
-            className="order-2 flex h-12 items-center justify-center sm:order-3 bg-emerald-600 hover:bg-emerald-700 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1"
+            className="order-3 bg-emerald-600 hover:bg-emerald-700 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1"
           >
             <Play className="w-3 h-3 text-emerald-200 fill-emerald-200 hidden sm:inline" />
             <span>진행</span>
@@ -7604,7 +7568,7 @@ function useMultiSelect(
               void onToggleOff(multiSelected);
               clearSelection();
             }}
-            className="order-5 flex h-12 items-center justify-center sm:order-1 bg-stone-800 hover:bg-stone-700 border border-stone-600 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-stone-100 shrink-0 cursor-pointer"
+            className="order-1 bg-stone-800 hover:bg-stone-700 border border-stone-600 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-stone-100 shrink-0 cursor-pointer"
           >
             퇴근
           </button>
@@ -7618,7 +7582,7 @@ function useMultiSelect(
               void onBounce(multiSelected);
               clearSelection();
             }}
-            className="order-7 flex h-12 items-center justify-center sm:order-4 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1 bg-rose-600 hover:bg-rose-700"
+            className="order-4 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer flex items-center gap-1 bg-rose-600 hover:bg-rose-700"
           >
             튕김
           </button>
@@ -7632,7 +7596,7 @@ function useMultiSelect(
               void onFinish(multiSelected);
               clearSelection();
             }}
-            className="order-1 flex h-12 items-center justify-center sm:order-6 bg-red-500 hover:bg-red-600 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer"
+            className="order-6 bg-red-500 hover:bg-red-600 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer"
           >
             종료
           </button>
@@ -7645,7 +7609,7 @@ function useMultiSelect(
             onCompleteSelection(multiSelected);
             clearSelection();
           }}
-          className="order-6 flex h-12 items-center justify-center sm:order-5 bg-blue-500 hover:bg-blue-600 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer"
+          className="order-5 bg-blue-500 hover:bg-blue-600 px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap shadow-sm active:scale-95 text-white shrink-0 cursor-pointer"
         >
           <span className="hidden sm:inline">일괄 기록</span>
           <span className="sm:hidden">일괄기록</span>
@@ -7655,7 +7619,7 @@ function useMultiSelect(
         <button
           type="button"
           onClick={clearSelection}
-          className="order-8 flex h-12 items-center justify-center sm:order-7 bg-stone-700 hover:bg-stone-600 text-stone-300 px-1 sm:h-auto sm:px-3 sm:py-1.5 rounded-xl font-black transition-all text-[15px] sm:text-xs whitespace-nowrap active:scale-95 shrink-0 cursor-pointer"
+          className="order-7 bg-stone-700 hover:bg-stone-600 text-stone-300 px-2 sm:px-3 py-1 sm:py-1.5 rounded-xl font-black transition-all text-[11px] sm:text-xs whitespace-nowrap active:scale-95 shrink-0 cursor-pointer"
         >
           취소
         </button>
