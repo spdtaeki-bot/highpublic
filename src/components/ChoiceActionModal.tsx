@@ -12,8 +12,6 @@ import {
 } from "lucide-react";
 import { format, addMinutes } from "date-fns";
 import { formatStaffNameComponents, cn } from "../lib/utils";
-import { focusWithoutKeyboard } from "../lib/touch";
-import { pickEstablishments } from "../lib/recentEstablishments";
 import { DispatchRecord, BouncedRecord, ActiveChoice } from "../types";
 
 export interface ChoiceActionModalProps {
@@ -26,8 +24,6 @@ export interface ChoiceActionModalProps {
   choiceEntryTime?: string;
   activeChoices?: Record<string, ActiveChoice>;
   establishments?: (string | { name: string; id?: string })[];
-  /** 오늘 쓴 가게, 최근 순 */
-  recentEstablishments?: string[];
   records?: DispatchRecord[];
   bouncedRecords?: BouncedRecord[];
   currentTime?: Date;
@@ -56,8 +52,6 @@ function getMinuteDiff(startStr: string, endStr: string): number {
   return diff;
 }
 
-const NO_RECENT: string[] = [];
-
 export function ChoiceActionModal({
   isOpen,
   mode,
@@ -68,7 +62,6 @@ export function ChoiceActionModal({
   choiceEntryTime,
   activeChoices,
   establishments = [],
-  recentEstablishments = NO_RECENT,
   records = [],
   bouncedRecords = [],
   currentTime,
@@ -106,13 +99,12 @@ export function ChoiceActionModal({
 
   // Filter suggestions
   const filteredEstablishments = useMemo(() => {
-    const picked = pickEstablishments(
-      allKnownEstablishmentNames,
-      recentEstablishments,
-      establishmentName,
-    );
-    return [...picked.recent, ...picked.others].slice(0, 15);
-  }, [allKnownEstablishmentNames, recentEstablishments, establishmentName]);
+    const term = establishmentName.trim().toLowerCase();
+    if (!term) return allKnownEstablishmentNames.slice(0, 12);
+    return allKnownEstablishmentNames
+      .filter((name) => name.toLowerCase().includes(term))
+      .slice(0, 15);
+  }, [allKnownEstablishmentNames, establishmentName]);
 
   const resolvedChoiceEntryTime = useMemo(() => {
     if (choiceEntryTime?.trim()) return choiceEntryTime.trim();
@@ -209,7 +201,7 @@ export function ChoiceActionModal({
     const trimmedEst = establishmentName.trim();
     if (!trimmedEst) {
       setError("가게명을 입력해주세요.");
-      focusWithoutKeyboard(inputRef.current);
+      inputRef.current?.focus();
       return;
     }
 
@@ -414,7 +406,7 @@ export function ChoiceActionModal({
 
             {/* Dropdown Suggestions */}
             {isDropdownOpen && filteredEstablishments.length > 0 && (
-              <div className="absolute left-0 right-0 top-full mt-1 bg-white border border-stone-200 rounded-2xl shadow-xl z-50 max-h-52 overflow-y-auto p-1.5 divide-y divide-stone-100">
+              <div className="absolute left-0 right-0 top-full mt-1 bg-white border border-stone-200 rounded-2xl shadow-xl z-50 max-h-36 overflow-y-auto p-1.5 divide-y divide-stone-100">
                 {filteredEstablishments.map((name) => (
                   <button
                     key={name}
@@ -428,7 +420,7 @@ export function ChoiceActionModal({
                       handleSelectEstablishment(name);
                     }}
                     className={cn(
-                      "w-full min-h-11 px-3 py-1.5 text-left text-sm font-black rounded-xl flex items-center justify-between transition-colors cursor-pointer",
+                      "w-full px-2.5 py-1.5 text-left text-xs font-bold rounded-xl flex items-center justify-between transition-colors cursor-pointer",
                       name === establishmentName
                         ? isProgress
                           ? "bg-emerald-50 text-emerald-900"

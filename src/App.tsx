@@ -171,9 +171,6 @@ import {
 import { createSaveQueue, withTimeout } from "./lib/saveQueue";
 import { UndoToast, type UndoToastState } from "./components/UndoToast";
 import { findDuplicateCollect } from "./lib/duplicateCollect";
-import { recentEstablishments } from "./lib/recentEstablishments";
-import { focusWithoutKeyboard, isTouchDevice } from "./lib/touch";
-import { EstablishmentPicker } from "./components/EstablishmentPicker";
 import {
   calculateEstablishmentCollection,
   getRecordCollectionHistory,
@@ -2084,12 +2081,6 @@ export default function App() {
     setIsChoiceModalOpen(false);
     setChoiceModalStaff([]);
   };
-
-  const todayEstablishments = useMemo(
-    () =>
-      recentEstablishments({ date: selectedDate, records, bouncedRecords, activeChoices }),
-    [selectedDate, records, bouncedRecords, activeChoices],
-  );
 
   const voiceEstablishments = useMemo(() => {
     const names = new Set<string>();
@@ -5548,7 +5539,6 @@ export default function App() {
                     })()}
                     allStaff={staff}
                     establishments={establishments}
-                    recentEstablishments={todayEstablishments}
                     checkInTimes={checkInTimes}
                     onAlert={(msg) => setAlertConfig({ message: msg })}
                   />
@@ -5665,7 +5655,6 @@ export default function App() {
                     choiceEntryTime={choiceActionModalConfig.choiceEntryTime}
                     activeChoices={activeChoices}
                     establishments={establishments}
-                    recentEstablishments={todayEstablishments}
                     records={records}
                     bouncedRecords={bouncedRecords}
                     currentTime={currentTime}
@@ -5683,7 +5672,6 @@ export default function App() {
                     staffWithOngoing={bounceModalConfig.staffWithOngoing}
                     staffWithoutOngoing={bounceModalConfig.staffWithoutOngoing}
                     establishments={establishments}
-                    recentEstablishments={todayEstablishments}
                     records={records}
                     bouncedRecords={bouncedRecords}
                     onConfirm={handleConfirmBounceModal}
@@ -12403,7 +12391,6 @@ function BounceEstablishmentModal({
   establishments = [],
   records = [],
   bouncedRecords = [],
-  recentEstablishments,
   onConfirm,
 }: {
   isOpen: boolean;
@@ -12413,7 +12400,6 @@ function BounceEstablishmentModal({
   establishments: { id: string; name: string }[];
   records?: DispatchRecord[];
   bouncedRecords?: BouncedRecord[];
-  recentEstablishments: string[];
   onConfirm: (establishmentName: string, time: string) => Promise<void>;
 }) {
   const [establishmentName, setEstablishmentName] = useState(
@@ -12421,7 +12407,6 @@ function BounceEstablishmentModal({
       ? staffWithOngoing[0].record.establishmentName || ""
       : "",
   );
-  const [query, setQuery] = useState("");
   const [time, setTime] = useState(format(new Date(), "HH:mm"));
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -12441,6 +12426,16 @@ function BounceEstablishmentModal({
     });
     return Array.from(set).sort((a, b) => a.localeCompare(b, "ko"));
   }, [establishments, records, bouncedRecords]);
+
+  const filteredEstablishments = useMemo(() => {
+    const query = establishmentName.trim().toLowerCase();
+    if (!query) {
+      return allKnownEstablishmentNames.slice(0, 10);
+    }
+    return allKnownEstablishmentNames
+      .filter((name) => name.toLowerCase().includes(query))
+      .slice(0, 10);
+  }, [allKnownEstablishmentNames, establishmentName]);
 
   const adjustMinutes = (deltaMinutes: number) => {
     const [hStr, mStr] = time.includes(":")
@@ -12488,7 +12483,7 @@ function BounceEstablishmentModal({
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.95, y: 15 }}
         onClick={(e) => e.stopPropagation()}
-        className="relative w-full max-w-md max-h-[94dvh] flex flex-col bg-white rounded-3xl shadow-2xl overflow-hidden border border-rose-100"
+        className="relative w-full max-w-md bg-white rounded-3xl shadow-2xl overflow-hidden border border-rose-100"
       >
         <div className="p-5 border-b border-rose-100/60 bg-gradient-to-r from-rose-900 via-red-900 to-stone-900 text-white flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -12516,7 +12511,7 @@ function BounceEstablishmentModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-4 sm:p-5 space-y-3.5 sm:space-y-4 overflow-y-auto">
+        <form onSubmit={handleSubmit} className="p-5 space-y-4">
           {/* Selected Staff Breakdown */}
           <div className="space-y-1.5">
             <label className="text-[11px] font-black text-stone-500 uppercase tracking-wider flex items-center gap-1">
@@ -12595,11 +12590,10 @@ function BounceEstablishmentModal({
                 value={establishmentName}
                 onChange={(e) => {
                   setEstablishmentName(e.target.value);
-                  setQuery(e.target.value);
                   if (error) setError(null);
                 }}
-                placeholder="아래에서 고르거나 이름을 입력하세요"
-                autoFocus={!isTouchDevice()}
+                placeholder="가게 이름을 입력하거나 아래에서 선택하세요..."
+                autoFocus
                 autoComplete="off"
                 className="w-full bg-stone-50 border border-stone-200 rounded-2xl pl-3.5 pr-8 py-3 text-sm font-black text-stone-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-rose-600/30 focus:border-rose-600 transition-all placeholder:text-stone-400"
               />
@@ -12608,8 +12602,7 @@ function BounceEstablishmentModal({
                   type="button"
                   onClick={() => {
                     setEstablishmentName("");
-                    setQuery("");
-                    focusWithoutKeyboard(inputRef.current);
+                    inputRef.current?.focus();
                   }}
                   className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-stone-400 hover:text-stone-600 rounded-full cursor-pointer"
                 >
@@ -12618,18 +12611,30 @@ function BounceEstablishmentModal({
               )}
             </div>
 
-            <EstablishmentPicker
-              names={allKnownEstablishmentNames}
-              recent={recentEstablishments}
-              query={query}
-              selected={establishmentName}
-              tone="rose"
-              onSelect={(name) => {
-                setEstablishmentName(name);
-                setQuery("");
-                if (error) setError(null);
-              }}
-            />
+            {/* Quick Suggestions - 초이스 모달과 동일한 구성 */}
+            {filteredEstablishments.length > 0 && (
+              <div className="flex flex-wrap justify-end gap-1 pt-1 max-h-24 overflow-y-auto">
+                {filteredEstablishments.map((name) => (
+                  <button
+                    type="button"
+                    key={name}
+                    onClick={() => {
+                      setEstablishmentName(name);
+                      inputRef.current?.blur();
+                      if (error) setError(null);
+                    }}
+                    className={cn(
+                      "px-2 py-1 rounded-lg text-[11px] font-extrabold border transition-all cursor-pointer",
+                      establishmentName === name
+                        ? "bg-rose-600 text-white border-rose-600 shadow-xs"
+                        : "bg-stone-50 text-stone-600 border-stone-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200",
+                    )}
+                  >
+                    {name}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Time Input with Direct Click Selection & +1/-1 Buttons */}
@@ -12870,7 +12875,6 @@ function DispatchFormModal({
   allRecords,
   allStaff,
   establishments,
-  recentEstablishments,
   checkInTimes,
   onAlert,
 }: {
@@ -12883,7 +12887,6 @@ function DispatchFormModal({
   allRecords: DispatchRecord[];
   allStaff?: Staff[];
   establishments: { id: string; name: string }[];
-  recentEstablishments: string[];
   checkInTimes: Record<string, any>;
   onAlert: (message: string) => void;
 }) {
@@ -12988,7 +12991,14 @@ function DispatchFormModal({
     [establishments],
   );
 
-  const [establishmentQuery, setEstablishmentQuery] = useState("");
+  const filteredEstablishments = useMemo(() => {
+    const term = formData.establishmentName.trim().toLowerCase();
+    if (!term) return establishmentNames.slice(0, 10);
+    return establishmentNames
+      .filter((name) => name.toLowerCase().includes(term))
+      .slice(0, 10);
+  }, [establishmentNames, formData.establishmentName]);
+
 
   const toggleStaffSelection = (name: string) => {
     const s =
@@ -13037,7 +13047,6 @@ function DispatchFormModal({
   const endTimeInputRef = useRef<HTMLInputElement>(null);
 
   const handleSelectEstablishment = (name: string) => {
-    setEstablishmentQuery("");
     setFormData((prev) => ({
       ...prev,
       establishmentName: name,
@@ -14141,13 +14150,12 @@ function DispatchFormModal({
                   required
                   type="text"
                   value={formData.establishmentName}
-                  onChange={(e) => {
-                    setEstablishmentQuery(e.target.value);
+                  onChange={(e) =>
                     setFormData((prev) => ({
                       ...prev,
                       establishmentName: e.target.value,
-                    }));
-                  }}
+                    }))
+                  }
                   onFocus={(e) => e.target.select()}
                   onClick={(e) => {
                     (e.target as HTMLInputElement).select();
@@ -14164,8 +14172,7 @@ function DispatchFormModal({
                         ...prev,
                         establishmentName: "",
                       }));
-                      setEstablishmentQuery("");
-                      focusWithoutKeyboard(establishmentInputRef.current);
+                      establishmentInputRef.current?.focus();
                     }}
                     className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-stone-400 hover:text-stone-700 rounded-full cursor-pointer"
                     aria-label="업소명 지우기"
@@ -14174,16 +14181,29 @@ function DispatchFormModal({
                   </button>
                 )}
               </div>
+
+              {filteredEstablishments.length > 0 && (
+                <div className="flex flex-wrap justify-end gap-1 pt-1">
+                  {filteredEstablishments.map((establishmentName) => (
+                    <button
+                      key={establishmentName}
+                      type="button"
+                      onClick={() =>
+                        handleSelectEstablishment(establishmentName)
+                      }
+                      className={cn(
+                        "px-2 py-1 rounded-lg text-[11px] font-extrabold border transition-all active:scale-95 cursor-pointer",
+                        formData.establishmentName === establishmentName
+                          ? "bg-stone-900 text-white border-stone-900 shadow-xs"
+                          : "bg-stone-50 text-stone-600 border-stone-200 hover:bg-stone-100 hover:text-stone-900",
+                      )}
+                    >
+                      {establishmentName}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
-            <EstablishmentPicker
-              className="col-span-2 max-h-44"
-              names={establishmentNames}
-              recent={recentEstablishments}
-              query={establishmentQuery}
-              selected={formData.establishmentName}
-              tone="stone"
-              onSelect={handleSelectEstablishment}
-            />
           </div>
 
           {/* 4. 시작 시간 / 종료 시간 */}
