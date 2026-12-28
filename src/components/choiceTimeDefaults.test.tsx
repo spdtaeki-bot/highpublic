@@ -174,6 +174,43 @@ test("진행/튕김 시간은 멈춘 currentTime이 아니라 지금 시각이�
   }
 });
 
+test("진행/튕김 가게 목록은 예전처럼 작은 드롭다운이고 오늘 간 가게를 앞에 두지 않는다", async () => {
+  const restore = freezeNow(NOW);
+  let view: { host: HTMLElement; unmount: () => Promise<void> } | undefined;
+  try {
+    view = await render(
+      <ChoiceActionModal
+        isOpen
+        mode="PROGRESS"
+        onClose={() => {}}
+        staffNames={["하퍼"]}
+        initialEstablishmentName=""
+        establishments={["홍콩", "리치", "미술관", "갤러리"]}
+        onConfirm={() => {}}
+      />,
+    );
+    const input = view.host.querySelector<HTMLInputElement>('input[placeholder="가게명을 입력하세요"]');
+    assert.ok(input);
+    await act(async () => {
+      input.focus();
+      input.dispatchEvent(new FocusEvent("focus", { bubbles: true }));
+    });
+    assert.equal(view.host.textContent?.includes("오늘 간 가게"), false);
+    const options = [...view.host.querySelectorAll("button")].filter((node) =>
+      ["홍콩", "리치", "미술관", "갤러리"].includes(node.textContent?.trim() || ""),
+    );
+    assert.deepEqual(
+      options.map((node) => node.textContent?.trim()),
+      ["갤러리", "리치", "미술관", "홍콩"],
+    );
+    assert.equal(options[0]?.className.includes("text-xs"), true);
+    assert.equal(options[0]?.className.includes("min-h-11"), false);
+  } finally {
+    await view?.unmount();
+    restore();
+  }
+});
+
 test("진행 완료는 확인이 끝나기 전에 다시 눌러도 한 번만 전달한다", async () => {
   const restore = freezeNow(NOW);
   let calls = 0;
