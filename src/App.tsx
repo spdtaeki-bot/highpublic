@@ -91,6 +91,17 @@ import {
 } from "./types";
 import { calculateExpectedDeposit } from "./lib/dispatchPricing";
 import {
+  defaultHopperTcEffectiveDate,
+  highHopperTcNameSet,
+  hopperTcRateOnDate,
+  isHighHopperTcStaff,
+  HOPPER_TC_RATE_DEFAULT,
+  HOPPER_TC_RATE_HIGH,
+  HOPPER_TC_TIER_START_DATE,
+  type HopperTcRate,
+} from "./lib/hopperTcRate";
+import { HopperTcMarker } from "./components/HopperTcMarker";
+import {
   addDispatch,
   updateDispatch,
   updateDispatchesAtomically,
@@ -117,6 +128,7 @@ import {
   updateManualDailyProfitsMultiple,
   addStaff,
   updateStaff,
+  applyHopperTcRate,
   deleteStaff,
   checkTimeOverlap,
   subscribeToEstablishments,
@@ -4834,6 +4846,10 @@ export default function App() {
                                               >
                                                 {main4}
                                               </span>
+                                              <HopperTcMarker
+                                                show={isHighHopperTcStaff(s, selectedDate)}
+                                                className="mt-0.5"
+                                              />
                                               {affiliation && (
                                                 <span
                                                   className={cn(
@@ -5634,6 +5650,7 @@ export default function App() {
                       setChoiceModalStaff([]);
                     }}
                     staffNames={choiceModalStaff}
+                    highHopperTcNames={highHopperTcNameSet(staff, selectedDate)}
                     establishments={establishments}
                     onConfirm={handleConfirmChoiceModal}
                   />
@@ -5648,6 +5665,7 @@ export default function App() {
                     mode={choiceActionModalConfig.mode}
                     onClose={() => setChoiceActionModalConfig(null)}
                     staffNames={choiceActionModalConfig.staffNames}
+                    highHopperTcNames={highHopperTcNameSet(staff, selectedDate)}
                     initialEstablishmentName={
                       choiceActionModalConfig.initialEstablishmentName
                     }
@@ -6595,19 +6613,28 @@ function StatusStaffModal({
 
 function StaffEditModal({
   staff,
+  selectedDate,
   onClose,
   onAlert,
 }: {
   staff: Staff;
+  selectedDate: string;
   onClose: () => void;
   onAlert: (msg: string) => void;
 }) {
   const [name, setName] = useState(staff.name);
   const [type, setType] = useState<StaffType>(staff.type);
   const [accountNumber, setAccountNumber] = useState(staff.accountNumber || "");
+  const [hopperTcRate, setHopperTcRate] = useState<HopperTcRate>(
+    hopperTcRateOnDate(staff, selectedDate),
+  );
+  const [hopperTcEffectiveDate, setHopperTcEffectiveDate] = useState(
+    defaultHopperTcEffectiveDate(staff, selectedDate),
+  );
   const [isSaving, setIsSaving] = useState(false);
 
   const parsed = useMemo(() => formatStaffNameComponents(name), [name]);
+  const currentHopperRate = hopperTcRateOnDate(staff, selectedDate);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -6625,6 +6652,19 @@ function StaffEditModal({
         office: deleteField(),
         accountNumber: accountNumber.trim(),
       });
+      if (type === "HOPPER") {
+        const rateChanged = hopperTcRate !== currentHopperRate;
+        const dateChanged =
+          hopperTcEffectiveDate !==
+          defaultHopperTcEffectiveDate(staff, selectedDate);
+        if (rateChanged || dateChanged) {
+          await applyHopperTcRate(
+            staff.id!,
+            hopperTcRate,
+            hopperTcEffectiveDate,
+          );
+        }
+      }
       onClose();
     } catch (error) {
       console.error("직원 수정 오류:", error);
@@ -6730,6 +6770,47 @@ function StaffEditModal({
               placeholder="은행 및 계좌번호"
             />
           </div>
+
+          {type === "HOPPER" && (
+            <div className="space-y-2">
+              <label className="text-xs font-bold text-stone-400 uppercase ml-1">
+                하퍼 TC 단가
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                {([HOPPER_TC_RATE_DEFAULT, HOPPER_TC_RATE_HIGH] as HopperTcRate[]).map(
+                  (rate) => (
+                    <button
+                      key={rate}
+                      type="button"
+                      onClick={() => setHopperTcRate(rate)}
+                      className={cn(
+                        "py-2.5 rounded-xl border text-[11px] font-black transition-all",
+                        hopperTcRate === rate
+                          ? "bg-purple-600 border-purple-600 text-white shadow-md"
+                          : "bg-white border-stone-200 text-stone-500 hover:border-stone-400",
+                      )}
+                    >
+                      {rate === HOPPER_TC_RATE_HIGH ? "12만" : "11만 (기본)"}
+                    </button>
+                  ),
+                )}
+              </div>
+              <label className="text-xs font-bold text-stone-400 uppercase ml-1">
+                적용 시작 영업일
+              </label>
+              <input
+                type="date"
+                min={HOPPER_TC_TIER_START_DATE}
+                value={hopperTcEffectiveDate}
+                onChange={(e) => setHopperTcEffectiveDate(e.target.value)}
+                className="w-full bg-stone-50 border border-stone-200 rounded-2xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-stone-900/10 font-bold"
+              />
+              <p className="text-[11px] font-bold text-stone-400 leading-relaxed px-1">
+                2026-12-28부터 적용됩니다. 시작일 이후 기록만 다시 계산하고, 그 전
+                기록과 이미 받은 수금액은 그대로 둡니다.
+              </p>
+            </div>
+          )}
 
           <div className="pt-2 flex gap-3">
             <button
@@ -7187,6 +7268,7 @@ function ManagementModal({
                         >
                           <div className="flex items-center gap-1">
                             {s.name}
+                            <HopperTcMarker show={isHighHopperTcStaff(s, selectedDate)} />
                             <span
                               className={cn(
                                 "px-1 py-0.5 rounded text-[7px] font-bold text-white shrink-0",
@@ -7416,6 +7498,7 @@ function ManagementModal({
           {editingStaff && (
             <StaffEditModal
               staff={editingStaff}
+              selectedDate={selectedDate}
               onClose={() => setEditingStaff(null)}
               onAlert={onAlert}
             />

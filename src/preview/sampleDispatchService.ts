@@ -10,6 +10,14 @@ import {
 import { dispatchDocId } from "../lib/pendingActions";
 import { undoBlockedReason, type UndoPlan, type UndoResult } from "../lib/undoAction";
 import type { ActiveChoice, BouncedRecord, DispatchRecord, Staff, StaffType } from "../types";
+import { calculateDispatchMoney } from "../lib/dispatchPricing";
+import {
+  assignedHopperHourlyRate,
+  collectedAmountPatchAfterHopperReprice,
+  nextHopperTcRateHistory,
+  resolveStaffForDispatch,
+  type HopperTcRate,
+} from "../lib/hopperTcRate";
 import {
   buildSampleRecords,
   buildSampleStaff,
@@ -182,6 +190,51 @@ export const subscribeToStaff = (callback: (staffList: Staff[]) => void) => {
   emit();
   return () => staffListeners.delete(emit);
 };
+
+function priceSampleRecord(record: DispatchRecord, existing: DispatchRecord[]) {
+  const staffId =
+    record.staffId || resolveStaffForDispatch(staff, record)?.id;
+  const hopperHourlyRate = assignedHopperHourlyRate(staff, {
+    ...record,
+    staffId,
+  });
+  const money = calculateDispatchMoney(
+    { ...record, staffId, hopperHourlyRate },
+    existing.map((item) => ({
+      ...item,
+      hopperHourlyRate: assignedHopperHourlyRate(staff, item),
+    })),
+  );
+  return { money, staffId };
+}
+
+function repriceSampleStaffDate(staffName: string, date: string) {
+  const day = records
+    .filter((record) => record.staffName === staffName && record.date === date)
+    .sort((a, b) => {
+      const aStart = a.startTime?.toDate ? a.startTime.toDate() : new Date(a.startTime);
+      const bStart = b.startTime?.toDate ? b.startTime.toDate() : new Date(b.startTime);
+      return aStart.getTime() - bStart.getTime();
+    });
+  day.forEach((record, index) => {
+    if (record.systemType === "TABLE") return;
+    const previousTotal = record.totalAmount || 0;
+    const { money, staffId } = priceSampleRecord(record, day.slice(0, index));
+    const collectionPatch =
+      record.systemType === "HOPPER"
+        ? collectedAmountPatchAfterHopperReprice(record, previousTotal, money.totalAmount)
+        : {};
+    Object.assign(record, {
+      durationHours: money.durationHours,
+      totalAmount: money.totalAmount,
+      commission: money.commission,
+      staffPayment: money.staffPayment,
+      tip: money.tip,
+      ...(staffId ? { staffId } : {}),
+      ...collectionPatch,
+    });
+  });
+}
 
 export const subscribeToEstablishments = (
   callback: (items: { id: string; name: string }[]) => void,
@@ -378,7 +431,7 @@ export const addDispatch = async (data: Partial<DispatchRecord> & { date: string
     new Date(data.startTime?.toDate ? data.startTime.toDate() : data.startTime),
     new Date(data.endTime?.toDate ? data.endTime.toDate() : data.endTime),
   );
-  records.unshift({
+  const draft = {
     id,
     uid: "sample",
     createdAt: previewStamp(new Date().toISOString()),
@@ -393,7 +446,20 @@ export const addDispatch = async (data: Partial<DispatchRecord> & { date: string
     startTime: previewStamp(new Date().toISOString()),
     endTime: previewStamp(new Date().toISOString()),
     ...data,
-  } as DispatchRecord);
+  } as DispatchRecord;
+  const existing = records.filter(
+    (record) => record.staffName === draft.staffName && record.date === draft.date,
+  );
+  const { money, staffId } = priceSampleRecord(draft, existing);
+  records.unshift({
+    ...draft,
+    durationHours: money.durationHours,
+    totalAmount: money.totalAmount,
+    commission: money.commission,
+    staffPayment: money.staffPayment,
+    ...(staffId ? { staffId } : {}),
+  });
+  repriceSampleStaffDate(draft.staffName, draft.date);
   emitAll();
   return id;
 };
@@ -494,6 +560,37 @@ export const addStaff = async (
 export const updateStaff = async (id: string, data: Partial<Staff>) => {
   const person = staff.find((item) => item.id === id);
   if (person) Object.assign(person, data);
+  emitAll();
+};
+
+export const applyHopperTcRate = async (
+  staffId: string,
+  rate: HopperTcRate,
+  effectiveDate: string,
+) => {
+  const person = staff.find((item) => item.id === staffId);
+  if (!person) throw new Error("직원을 찾을 수 없습니다.");
+  if (person.type !== "HOPPER") {
+    throw new Error("하퍼 직원만 TC 단가를 지정할 수 있습니다.");
+  }
+  Object.assign(person, nextHopperTcRateHistory(person, rate, effectiveDate));
+  const names = new Set(
+    [person.name, ...(person.previousNames || [])].map((name) => name.trim()).filter(Boolean),
+  );
+  const dates = new Set(
+    records
+      .filter(
+        (record) =>
+          record.systemType === "HOPPER" &&
+          record.date >= effectiveDate &&
+          (record.staffId === staffId || (!record.staffId && names.has(record.staffName))),
+      )
+      .map((record) => `${record.staffName}___${record.date}`),
+  );
+  dates.forEach((key) => {
+    const [staffName, date] = key.split("___");
+    repriceSampleStaffDate(staffName, date);
+  });
   emitAll();
 };
 

@@ -550,6 +550,8 @@ test("하퍼 단가는 12월 21일부터 청구 11만이고 반타임은 그 절
   assert.equal(hopperHourlyRate(HOPPER_OLD_DATE), 100000);
   assert.equal(hopperHourlyRate(HOPPER_NEW_DATE), 110000);
   assert.equal(hopperHourlyRate("2026-12-22"), 110000);
+  assert.equal(hopperHourlyRate("2026-12-28"), 110000);
+  assert.equal(hopperHourlyRate("2026-12-28", 120000), 120000);
 
   const hopper = calculateDispatchMoney(
     record({

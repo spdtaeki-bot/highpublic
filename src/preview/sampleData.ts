@@ -92,13 +92,37 @@ export function buildSampleRecords(dayCount = SAMPLE_DAY_COUNT): DispatchRecord[
 }
 
 export function buildSampleStaff(): Staff[] {
-  return SAMPLE_STAFF_NAMES.map((name, index) => ({
+  const base = SAMPLE_STAFF_NAMES.map((name, index) => ({
     id: `staff-${index + 1}`,
     name,
     active: true,
     uid: "sample",
     createdAt: previewStamp(`${SAMPLE_DATE}T18:00:00`),
-    type: index % 2 === 0 ? "COFFEE" : "PUBLIC",
-    employmentType: "DIRECT",
+    type: (index % 2 === 0 ? "COFFEE" : "PUBLIC") as Staff["type"],
+    employmentType: "DIRECT" as const,
   }));
+  return [
+    ...base,
+    {
+      id: "staff-hopper-default",
+      name: "하퍼 샘플가",
+      active: true,
+      uid: "sample",
+      createdAt: previewStamp(`${SAMPLE_DATE}T18:00:00`),
+      type: "HOPPER" as const,
+      employmentType: "DIRECT",
+    },
+    {
+      id: "staff-hopper-high",
+      name: "하퍼 샘플나",
+      active: true,
+      uid: "sample",
+      createdAt: previewStamp(`${SAMPLE_DATE}T18:00:00`),
+      type: "HOPPER" as const,
+      employmentType: "DIRECT",
+      hopperTcRate: 120000,
+      hopperTcRateEffectiveDate: "2026-12-28",
+      hopperTcRateHistory: [{ rate: 120000, effectiveDate: "2026-12-28" }],
+    },
+  ];
 }
