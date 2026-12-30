@@ -91,6 +91,20 @@ import {
 } from "./types";
 import { calculateExpectedDeposit } from "./lib/dispatchPricing";
 import {
+  defaultHopperTierEffectiveDate,
+  nextHopperTcRateHistory,
+} from "./lib/hopperTcTier";
+import {
+  findStaffByName,
+  HopperTcRateMark,
+} from "./components/HopperTcRateMark";
+import {
+  HOPPER_HIGH_HOURLY_RATE,
+  HOPPER_HOURLY_RATE,
+  HOPPER_TIER_START_DATE,
+  type HopperTcRate,
+} from "./lib/dispatchPricing";
+import {
   addDispatch,
   updateDispatch,
   updateDispatchesAtomically,
@@ -4844,6 +4858,7 @@ export default function App() {
                                                   {affiliation}
                                                 </span>
                                               )}
+                                              <HopperTcRateMark staff={s} />
                                             </div>
                                           );
                                         })()}
@@ -5634,6 +5649,7 @@ export default function App() {
                       setChoiceModalStaff([]);
                     }}
                     staffNames={choiceModalStaff}
+                    staffList={_staff}
                     establishments={establishments}
                     onConfirm={handleConfirmChoiceModal}
                   />
@@ -6352,6 +6368,7 @@ function StatusStaffModal({
                                 >
                                   {p.affiliation}
                                 </span>
+                                <HopperTcRateMark staff={s} />
                               </div>
                             );
                           })()}
@@ -6595,16 +6612,28 @@ function StatusStaffModal({
 
 function StaffEditModal({
   staff,
+  selectedDate,
   onClose,
   onAlert,
 }: {
   staff: Staff;
+  selectedDate: string;
   onClose: () => void;
   onAlert: (msg: string) => void;
 }) {
   const [name, setName] = useState(staff.name);
   const [type, setType] = useState<StaffType>(staff.type);
   const [accountNumber, setAccountNumber] = useState(staff.accountNumber || "");
+  const [hopperRate, setHopperRate] = useState<HopperTcRate>(() => {
+    const history = staff.hopperTcRateHistory || [];
+    if (history.length === 0) return HOPPER_HOURLY_RATE;
+    return history[history.length - 1].rate === HOPPER_HIGH_HOURLY_RATE
+      ? HOPPER_HIGH_HOURLY_RATE
+      : HOPPER_HOURLY_RATE;
+  });
+  const [hopperEffectiveDate, setHopperEffectiveDate] = useState(() =>
+    defaultHopperTierEffectiveDate(staff.hopperTcRateHistory, selectedDate),
+  );
   const [isSaving, setIsSaving] = useState(false);
 
   const parsed = useMemo(() => formatStaffNameComponents(name), [name]);
@@ -6615,6 +6644,18 @@ function StaffEditModal({
 
     const parsedInfo = formatStaffNameComponents(name.trim());
     const autoEmpType = parsedInfo.isDirect ? "DIRECT" : "DELEGATED";
+    const nextHistory =
+      type === "HOPPER"
+        ? nextHopperTcRateHistory({
+            currentHistory: staff.hopperTcRateHistory,
+            nextRate: hopperRate,
+            effectiveDate: hopperEffectiveDate,
+          })
+        : staff.hopperTcRateHistory;
+    const historyChanged =
+      type === "HOPPER" &&
+      JSON.stringify(nextHistory || []) !==
+        JSON.stringify(staff.hopperTcRateHistory || []);
 
     setIsSaving(true);
     try {
@@ -6624,6 +6665,7 @@ function StaffEditModal({
         employmentType: autoEmpType,
         office: deleteField(),
         accountNumber: accountNumber.trim(),
+        ...(historyChanged ? { hopperTcRateHistory: nextHistory } : {}),
       });
       onClose();
     } catch (error) {
@@ -6717,6 +6759,52 @@ function StaffEditModal({
               ))}
             </div>
           </div>
+
+          {type === "HOPPER" && (
+            <div className="space-y-2">
+              <label className="text-xs font-bold text-stone-400 uppercase ml-1">
+                하퍼 TC 단가
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                {([HOPPER_HOURLY_RATE, HOPPER_HIGH_HOURLY_RATE] as HopperTcRate[]).map(
+                  (rate) => (
+                    <button
+                      key={rate}
+                      type="button"
+                      onClick={() => setHopperRate(rate)}
+                      className={cn(
+                        "py-2.5 rounded-xl border text-[11px] font-black transition-all",
+                        hopperRate === rate
+                          ? "bg-purple-600 border-purple-600 text-white shadow-md"
+                          : "bg-white border-stone-200 text-stone-500 hover:border-stone-400",
+                      )}
+                    >
+                      {rate === HOPPER_HIGH_HOURLY_RATE ? "12만" : "11만 (기본)"}
+                    </button>
+                  ),
+                )}
+              </div>
+              <label className="text-xs font-bold text-stone-400 uppercase ml-1 block">
+                적용 영업일
+              </label>
+              <input
+                type="date"
+                min={HOPPER_TIER_START_DATE}
+                value={hopperEffectiveDate}
+                onChange={(e) =>
+                  setHopperEffectiveDate(
+                    e.target.value < HOPPER_TIER_START_DATE
+                      ? HOPPER_TIER_START_DATE
+                      : e.target.value,
+                  )
+                }
+                className="w-full bg-stone-50 border border-stone-200 rounded-2xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-stone-900/10 font-bold"
+              />
+              <p className="text-[11px] font-bold text-stone-400 pl-1">
+                이 날짜부터 청구·지급이 다시 계산됩니다. 12월 28일 이전 기록은 그대로입니다.
+              </p>
+            </div>
+          )}
 
           <div className="space-y-2">
             <label className="text-xs font-bold text-stone-400 uppercase ml-1">
@@ -7215,6 +7303,7 @@ function ManagementModal({
                                 </span>
                               );
                             })()}
+                            <HopperTcRateMark staff={s} />
                             {offStaffIds.includes(s.id!) && (
                               <span className="ml-1 text-[10px] text-red-500 font-black">
                                 [퇴근]
@@ -7416,6 +7505,7 @@ function ManagementModal({
           {editingStaff && (
             <StaffEditModal
               staff={editingStaff}
+              selectedDate={selectedDate}
               onClose={() => setEditingStaff(null)}
               onAlert={onAlert}
             />
@@ -14134,6 +14224,7 @@ function DispatchFormModal({
                         >
                           {p.affiliation}
                         </span>
+                        <HopperTcRateMark staff={findStaffByName(allStaff, name)} />
                       </button>
                     );
                   })}
@@ -14744,6 +14835,7 @@ function DispatchFormModal({
                                     >
                                       {p.affiliation}
                                     </span>
+                                    <HopperTcRateMark staff={s} />
                                   </div>
                                 </>
                               );

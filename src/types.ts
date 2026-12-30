@@ -34,9 +34,19 @@ export interface BouncedRecord {
   uid: string;
 }
 
+export type HopperTcRate = 110000 | 120000;
+
+/** 하퍼 직원 TC 단가 변경. 직원 문서 id 에 붙고, effectiveDate 영업일부터 적용된다. */
+export interface HopperTcRateChange {
+  rate: HopperTcRate;
+  effectiveDate: string; // YYYY-MM-DD
+}
+
 export interface DispatchRecord {
   id?: string;
   staffName: string;
+  /** 직원 문서 id. 같은 이름 직원을 가르기 위해 새 기록부터 남긴다. */
+  staffId?: string;
   establishmentName: string;
   systemType: SystemType;
   startTime: any; // Firestore Timestamp
@@ -86,6 +96,11 @@ export interface Staff {
   defaultTip?: number;
   accountNumber?: string;
   previousNames?: string[];
+  /**
+   * 하퍼 TC 단가 이력. 없으면 기본 110000.
+   * 각 항목은 해당 직원 문서에만 적용되고, effectiveDate 이전 기록은 바꾸지 않는다.
+   */
+  hopperTcRateHistory?: HopperTcRateChange[];
 }
 
 export interface ActiveChoice {

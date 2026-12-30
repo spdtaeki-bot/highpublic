@@ -11,8 +11,10 @@ import {
   tableFullTimeCommission,
   tableHalfTimeCommission,
   tableOfficeTake,
+  HOPPER_HIGH_HOURLY_RATE,
   HOPPER_HOURLY_RATE,
   HOPPER_NEW_RULE_START_DATE,
+  HOPPER_TIER_START_DATE,
   LEGACY_HOPPER_HOURLY_RATE,
   LEGACY_PUBLIC_HOURLY_RATE,
   PUBLIC_ATTENDANCE_FEE,
@@ -1155,6 +1157,127 @@ test("퍼블릭 최종입금은 12월 20일까지 기존 공제이고 12월 21�
       totalTip: 0,
     }),
     30000,
+  );
+});
+
+test("하퍼 12만 단가는 12월 28일부터이고 반타임은 6만이며 수수료는 그대로다", () => {
+  const highHistory = [
+    { rate: 120000 as const, effectiveDate: HOPPER_TIER_START_DATE },
+  ];
+  assert.equal(HOPPER_HIGH_HOURLY_RATE, 120000);
+  assert.equal(hopperHourlyRate("2026-12-27", highHistory), 110000);
+  assert.equal(hopperHourlyRate(HOPPER_TIER_START_DATE, highHistory), 120000);
+  assert.equal(hopperHourlyRate("2026-12-30", highHistory), 120000);
+  assert.equal(hopperHourlyRate(HOPPER_TIER_START_DATE), 110000);
+
+  const before = calculateDispatchMoney(
+    record({
+      id: "hopper-before-tier",
+      date: "2026-12-27",
+      systemType: "HOPPER",
+      staffName: "하퍼 가람",
+      start: at(27, 19, 0),
+      minutes: 60,
+      hopperTcRateHistory: highHistory,
+    }),
+    [],
+  );
+  assert.equal(before.totalAmount, 110000);
+  assert.equal(before.commission, 10000);
+  assert.equal(before.staffPayment, 100000);
+
+  const full = calculateDispatchMoney(
+    record({
+      id: "hopper-high",
+      date: HOPPER_TIER_START_DATE,
+      systemType: "HOPPER",
+      staffName: "하퍼 가람",
+      start: at(28, 19, 0),
+      minutes: 60,
+      hopperTcRateHistory: highHistory,
+    }),
+    [],
+  );
+  assert.equal(full.durationHours, 1);
+  assert.equal(full.totalAmount, 120000);
+  assert.equal(full.commission, 10000);
+  assert.equal(full.staffPayment, 110000);
+
+  const half = calculateDispatchMoney(
+    record({
+      id: "hopper-high-half",
+      date: HOPPER_TIER_START_DATE,
+      systemType: "HOPPER",
+      staffName: "하퍼 가람",
+      start: at(28, 21, 0),
+      minutes: 30,
+      hopperTcRateHistory: highHistory,
+    }),
+    [],
+  );
+  assert.equal(half.durationHours, 0.5);
+  assert.equal(half.totalAmount, 60000);
+  assert.equal(half.commission, 10000);
+  assert.equal(half.staffPayment, 50000);
+
+  const unset = calculateDispatchMoney(
+    record({
+      id: "hopper-unset",
+      date: HOPPER_TIER_START_DATE,
+      systemType: "HOPPER",
+      staffName: "하퍼 나래",
+      start: at(28, 19, 0),
+      minutes: 60,
+    }),
+    [],
+  );
+  assert.equal(unset.totalAmount, 110000);
+  assert.equal(unset.commission, 10000);
+  assert.equal(unset.staffPayment, 100000);
+
+  const laterBack = calculateDispatchMoney(
+    record({
+      id: "hopper-back",
+      date: "2026-12-31",
+      systemType: "HOPPER",
+      staffName: "하퍼 가람",
+      start: at(31, 19, 0),
+      minutes: 60,
+      hopperTcRateHistory: [
+        { rate: 120000, effectiveDate: "2026-12-28" },
+        { rate: 110000, effectiveDate: "2026-12-31" },
+      ],
+    }),
+    [],
+  );
+  assert.equal(laterBack.totalAmount, 110000);
+  assert.equal(laterBack.staffPayment, 100000);
+
+  const publicHour = calculateDispatchMoney(
+    record({
+      id: "public-after-tier",
+      date: HOPPER_TIER_START_DATE,
+      systemType: "PUBLIC",
+      staffName: "퍼블릭 민서",
+      start: at(28, 19, 0),
+      minutes: 60,
+      hopperTcRateHistory: highHistory,
+    }),
+    [],
+  );
+  assert.equal(publicHour.totalAmount, 90000);
+  assert.equal(publicHour.staffPayment, 80000);
+
+  assert.equal(
+    calculateExpectedDeposit({
+      date: HOPPER_TIER_START_DATE,
+      isDirect: true,
+      staffType: "HOPPER",
+      totalStaffPayment: full.staffPayment,
+      totalCollection: full.totalAmount,
+      totalTip: 0,
+    }),
+    90000,
   );
 });
 
