@@ -42,7 +42,14 @@ import {
   type UndoPlan,
   type UndoResult,
 } from '../lib/undoAction';
-import { DispatchRecord, BouncedRecord, SystemType, StaffType, ActiveChoice } from '../types';
+import { DispatchRecord, BouncedRecord, SystemType, StaffType, ActiveChoice, Staff } from '../types';
+import {
+  assignedHopperHourlyRate,
+  collectedAmountPatchAfterHopperReprice,
+  nextHopperTcRateHistory,
+  resolveStaffForDispatch,
+  type HopperTcRate,
+} from '../lib/hopperTcRate';
 import {
   buildActiveChoiceFieldWrites,
   isMissingDocumentError,
@@ -350,6 +357,67 @@ export const updateStaff = async (id: string, data: Partial<any>) => {
   }
 };
 
+/**
+ * 하퍼 직원 문서에 TC 단가를 저장하고, 적용 시작일 이후의 그 직원 기록만 다시 계산한다.
+ * 이미 받은 수금액과 지급 완료 표시는 유지한다.
+ */
+export const applyHopperTcRate = async (
+  staffId: string,
+  rate: HopperTcRate,
+  effectiveDate: string,
+) => {
+  try {
+    const staffDocRef = doc(db, STAFF_COLLECTION, staffId);
+    const staffSnapshot = await getDoc(staffDocRef);
+    if (!staffSnapshot.exists()) {
+      throw new Error('직원을 찾을 수 없습니다.');
+    }
+    const staff = { id: staffId, ...staffSnapshot.data() } as Staff;
+    if (staff.type !== 'HOPPER') {
+      throw new Error('하퍼 직원만 TC 단가를 지정할 수 있습니다.');
+    }
+    const next = nextHopperTcRateHistory(staff, rate, effectiveDate);
+    await updateDoc(staffDocRef, next);
+    cachedStaffForRates = cachedStaffForRates.some((person) => person.id === staffId)
+      ? cachedStaffForRates.map((person) =>
+          person.id === staffId ? { ...person, ...next } : person,
+        )
+      : [...cachedStaffForRates, { ...staff, ...next }];
+
+    const names = Array.from(
+      new Set(
+        [staff.name, ...(staff.previousNames || [])]
+          .map((name) => (name || '').trim())
+          .filter(Boolean),
+      ),
+    );
+    const dates = new Set<string>();
+    for (const name of names) {
+      const snapshot = await getDocs(
+        query(
+          collection(db, COLLECTION_NAME),
+          where('uid', '==', FIXED_UID),
+          where('staffName', '==', name),
+        ),
+      );
+      snapshot.docs.forEach((docSnap) => {
+        const record = docSnap.data() as DispatchRecord;
+        if (record.systemType !== 'HOPPER') return;
+        if (record.date < effectiveDate) return;
+        if (record.staffId && record.staffId !== staffId) return;
+        dates.add(record.date);
+      });
+    }
+    for (const date of dates) {
+      for (const name of names) {
+        await syncStaffDailyStats(name, date);
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `${STAFF_COLLECTION}/${staffId}`);
+  }
+};
+
 export const deleteStaff = async (id: string) => {
   try {
     await deleteDoc(doc(db, STAFF_COLLECTION, id));
@@ -367,6 +435,7 @@ export const subscribeToStaff = (callback: (staff: any[]) => void, onError?: (er
   return onSnapshot(q, (snapshot) => {
     deferWhileCollectTyping("staff", () => {
       const staff = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() }));
+      rememberStaffForRates(staff as Staff[]);
       callback(staff);
       void clearObsoleteStaffOfficeFields(staff);
     });
@@ -746,8 +815,70 @@ const toFirestoreStats = (money: DispatchMoney) => ({
   endTime: Timestamp.fromDate(money.endTime),
 });
 
-const calculateDispatchStats = (data: { id?: string, startTime: any, endTime: any, systemType: SystemType, isBanti?: boolean, isNoBanti?: boolean, isRoundUp?: boolean, isRoundDownHalf?: boolean, isRoundDownFull?: boolean, extraFullUnits?: number, staffName: string, date: string, tip?: number, durationHours?: number, commission?: number, totalAmount?: number, staffPayment?: number }, existingRecords: DispatchRecord[]) => {
-  return toFirestoreStats(calculateDispatchMoney(data, existingRecords));
+let cachedStaffForRates: Staff[] = [];
+
+export function rememberStaffForRates(staffList: Staff[]) {
+  cachedStaffForRates = staffList;
+}
+
+async function loadStaffForRates(): Promise<Staff[]> {
+  if (cachedStaffForRates.length > 0) return cachedStaffForRates;
+  const snapshot = await getDocs(
+    query(collection(db, STAFF_COLLECTION), where('uid', '==', FIXED_UID)),
+  );
+  cachedStaffForRates = snapshot.docs.map(
+    (docSnap) => ({ id: docSnap.id, ...docSnap.data() }) as Staff,
+  );
+  return cachedStaffForRates;
+}
+
+function withAssignedHopperRate<T extends {
+  staffId?: string;
+  staffName: string;
+  date: string;
+  systemType?: SystemType;
+}>(record: T, staffList: Staff[]): T & { hopperHourlyRate: number; staffId?: string } {
+  const staff = resolveStaffForDispatch(staffList, record);
+  return {
+    ...record,
+    staffId: record.staffId || staff?.id,
+    hopperHourlyRate: assignedHopperHourlyRate(staffList, {
+      ...record,
+      staffId: record.staffId || staff?.id,
+    }),
+  };
+}
+
+const calculateDispatchStats = (
+  data: {
+    id?: string;
+    startTime: any;
+    endTime: any;
+    systemType: SystemType;
+    isBanti?: boolean;
+    isNoBanti?: boolean;
+    isRoundUp?: boolean;
+    isRoundDownHalf?: boolean;
+    isRoundDownFull?: boolean;
+    extraFullUnits?: number;
+    staffName: string;
+    staffId?: string;
+    date: string;
+    tip?: number;
+    durationHours?: number;
+    commission?: number;
+    totalAmount?: number;
+    staffPayment?: number;
+    hopperHourlyRate?: number;
+  },
+  existingRecords: DispatchRecord[],
+  staffList: Staff[] = cachedStaffForRates,
+) => {
+  const priced = withAssignedHopperRate(data, staffList);
+  const existing = existingRecords.map((record) =>
+    withAssignedHopperRate(record, staffList),
+  );
+  return toFirestoreStats(calculateDispatchMoney(priced, existing));
 };
 
 const legacyStatsChanged = (
@@ -762,6 +893,7 @@ const legacyStatsChanged = (
 
 export const syncStaffDailyStats = async (staffName: string, date: string) => {
   try {
+    const staffList = await loadStaffForRates();
     const q = query(
       collection(db, COLLECTION_NAME),
       where('uid', '==', FIXED_UID),
@@ -791,10 +923,29 @@ export const syncStaffDailyStats = async (staffName: string, date: string) => {
       const r = records[i];
       if (usesNewTablePricing(r.date, r.systemType)) continue;
       const previousRecords = records.slice(0, i);
-      const newStats = calculateDispatchStats(r as any, previousRecords);
+      const newStats = calculateDispatchStats(r as any, previousRecords, staffList);
+      const collectionPatch =
+        r.systemType === 'HOPPER'
+          ? collectedAmountPatchAfterHopperReprice(r, r.totalAmount || 0, newStats.totalAmount)
+          : {};
+      const staffIdPatch =
+        !r.staffId &&
+        r.date >= '2026-12-28' &&
+        resolveStaffForDispatch(staffList, r)?.id
+          ? { staffId: resolveStaffForDispatch(staffList, r)!.id }
+          : {};
 
-      if (legacyStatsChanged(r, newStats)) {
-        await updateDoc(doc(db, COLLECTION_NAME, r.id!), newStats);
+      if (
+        legacyStatsChanged(r, newStats) ||
+        collectionPatch.collectedAmount !== undefined ||
+        collectionPatch.wasUnpaid === true ||
+        !!staffIdPatch.staffId
+      ) {
+        await updateDoc(doc(db, COLLECTION_NAME, r.id!), {
+          ...newStats,
+          ...collectionPatch,
+          ...staffIdPatch,
+        });
       }
     }
   } catch (error) {
@@ -823,11 +974,14 @@ export const addDispatch = async (data: Omit<DispatchRecord, 'id' | 'uid' | 'cre
       throw new Error(`${data.staffName} 직원의 같은 시간대 파견기록이 이미 존재합니다.`);
     }
 
-    const stats = calculateDispatchStats(data as any, existingRecords);
+    const staffList = await loadStaffForRates();
+    const stats = calculateDispatchStats(data as any, existingRecords, staffList);
+    const matchedStaff = resolveStaffForDispatch(staffList, data);
 
     const record: Omit<DispatchRecord, 'id'> = {
       ...data,
       ...stats,
+      ...(matchedStaff?.id ? { staffId: matchedStaff.id } : {}),
       uid: FIXED_UID,
       createdAt: Timestamp.now(),
       wasUnpaid: data.paymentMethod === 'UNPAID',
@@ -915,8 +1069,28 @@ export const updateDispatch = async (id: string, data: Partial<DispatchRecord>) 
         throw new Error(`${staffName} 직원의 같은 시간대 파견기록이 이미 존재합니다.`);
       }
 
-      const stats = calculateDispatchStats(fullData as any, existingRecords);
-      updateData = { ...updateData, ...stats };
+      const staffList = await loadStaffForRates();
+      const stats = calculateDispatchStats(fullData as any, existingRecords, staffList);
+      const collectionPatch =
+        fullData.systemType === 'HOPPER'
+          ? collectedAmountPatchAfterHopperReprice(
+              docData,
+              docData.totalAmount || 0,
+              stats.totalAmount,
+            )
+          : {};
+      const matchedStaff = resolveStaffForDispatch(staffList, {
+        staffId: fullData.staffId,
+        staffName,
+        date,
+        systemType: fullData.systemType,
+      });
+      updateData = {
+        ...updateData,
+        ...stats,
+        ...collectionPatch,
+        ...(matchedStaff?.id ? { staffId: matchedStaff.id } : {}),
+      };
     }
 
     if (data.paymentMethod === 'UNPAID') {
@@ -1341,7 +1515,7 @@ async function undoOne(date: string, item: UndoItem): Promise<string | null> {
 
     if (item.kind === 'finish') {
       const reopened = { ...record, endTime: record!.startTime } as any;
-      transaction.update(recordRef!, calculateDispatchStats(reopened, others));
+      transaction.update(recordRef!, calculateDispatchStats(reopened, others, cachedStaffForRates));
       return null;
     }
     if (item.kind === 'progress') transaction.delete(recordRef!);

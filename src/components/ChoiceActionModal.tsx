@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { format, addMinutes } from "date-fns";
 import { formatStaffNameComponents, cn } from "../lib/utils";
+import { HopperTcMarker } from "./HopperTcMarker";
 import { DispatchRecord, BouncedRecord, ActiveChoice } from "../types";
 
 export interface ChoiceActionModalProps {
@@ -19,6 +20,7 @@ export interface ChoiceActionModalProps {
   mode: "PROGRESS" | "BOUNCE";
   onClose: () => void;
   staffNames: string[];
+  highHopperTcNames?: Iterable<string>;
   initialEstablishmentName: string;
   initialTime?: string;
   choiceEntryTime?: string;
@@ -57,6 +59,7 @@ export function ChoiceActionModal({
   mode,
   onClose,
   staffNames,
+  highHopperTcNames,
   initialEstablishmentName,
   initialTime,
   choiceEntryTime,
@@ -67,6 +70,7 @@ export function ChoiceActionModal({
   currentTime,
   onConfirm,
 }: ChoiceActionModalProps) {
+  const highHopperNames = new Set(highHopperTcNames || []);
   const [establishmentName, setEstablishmentName] = useState(
     initialEstablishmentName || "",
   );
@@ -324,6 +328,7 @@ export function ChoiceActionModal({
                     )}
                   >
                     <span>{comp.namePart || name}</span>
+                    <HopperTcMarker show={highHopperNames.has(name)} />
                     {comp.affiliation && comp.affiliation !== "직속" && (
                       <span className="text-[9.5px] px-1 py-0.2 rounded bg-stone-200/80 text-stone-700 font-bold">
                         {comp.affiliation}

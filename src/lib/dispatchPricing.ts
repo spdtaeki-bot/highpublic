@@ -24,6 +24,15 @@ export const LEGACY_HOPPER_HOURLY_RATE = 100000;
 export const HOPPER_HOURLY_RATE = 110000;
 
 /**
+ * 2026-12-28부터 직원별로 지정할 수 있는 하퍼 정타임 청구 단가.
+ * 단위 수수료는 그대로 두고, 늘어난 금액은 지급 쪽으로 간다.
+ */
+export const HOPPER_HIGH_HOURLY_RATE = 120000;
+
+/** 직원별 12만 단가가 적용될 수 있는 첫 영업일. */
+export const HOPPER_TC_TIER_START_DATE = "2026-12-28";
+
+/**
  * 퍼블릭(PUBLIC) 새 TC·출근비·운영비가 적용되는 첫 영업일.
  * 이 날짜보다 앞선 PUBLIC 기록은 청구 8만·지급 7만(단위 수수료 1만)을 그대로 쓰고,
  * 직속 최종입금도 지급액 그대로다.
@@ -94,6 +103,9 @@ export type DispatchPricingRecord = {
   commission?: number;
   totalAmount?: number;
   staffPayment?: number;
+  staffId?: string;
+  /** 이 기록에 적용할 하퍼 청구 단가. 없으면 날짜별 기본 단가. */
+  hopperHourlyRate?: number;
 };
 
 export type DispatchMoney = {
@@ -130,10 +142,19 @@ export function usesNewHopperPricing(
 }
 
 /** 하퍼 청구 단가. 반타임(0.5T)은 별도 상수가 아니라 이 단가에 시간을 곱한다. */
-export function hopperHourlyRate(date: string | undefined): number {
-  return usesNewHopperPricing(date, "HOPPER")
-    ? HOPPER_HOURLY_RATE
-    : LEGACY_HOPPER_HOURLY_RATE;
+export function hopperHourlyRate(
+  date: string | undefined,
+  assignedRate?: number,
+): number {
+  if (!usesNewHopperPricing(date, "HOPPER")) return LEGACY_HOPPER_HOURLY_RATE;
+  if (
+    typeof date === "string" &&
+    date >= HOPPER_TC_TIER_START_DATE &&
+    assignedRate === HOPPER_HIGH_HOURLY_RATE
+  ) {
+    return HOPPER_HIGH_HOURLY_RATE;
+  }
+  return HOPPER_HOURLY_RATE;
 }
 
 export function usesNewPublicPricing(
@@ -408,7 +429,7 @@ export function calculateLegacyDispatchMoney(
   } else {
     const rate =
       data.systemType === "HOPPER"
-        ? hopperHourlyRate(data.date)
+        ? hopperHourlyRate(data.date, data.hopperHourlyRate)
         : data.systemType === "PUBLIC"
           ? publicHourlyRate(data.date)
           : SYSTEM_RATES[data.systemType];

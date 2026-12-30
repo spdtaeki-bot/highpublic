@@ -61,6 +61,8 @@ export interface DispatchRecord {
   isRoundDownHalf?: boolean;
   isRoundDownFull?: boolean;
   extraFullUnits?: number;
+  /** 직원 문서 ID. 같은 이름이 있어도 하퍼 TC 단가를 이 값으로 가른다. */
+  staffId?: string;
   isDispatchBoxCollection?: boolean;
   tip?: number;
   depositorName?: string;
@@ -86,6 +88,21 @@ export interface Staff {
   defaultTip?: number;
   accountNumber?: string;
   previousNames?: string[];
+  /**
+   * 현재(가장 늦은 적용일) 하퍼 TC 청구 단가.
+   * 없거나 110000이면 기본 단가. 120000만 12만 단가다.
+   */
+  hopperTcRate?: 110000 | 120000;
+  /** hopperTcRate 가 적용되기 시작한 영업일 YYYY-MM-DD. */
+  hopperTcRateEffectiveDate?: string;
+  /**
+   * 하퍼 TC 단가 변경 이력. 각 항목은 그 영업일부터 다음 변경 전까지 적용된다.
+   * 직원 문서 ID에 붙어 있으며 표시 이름만으로 저장하지 않는다.
+   */
+  hopperTcRateHistory?: Array<{
+    rate: 110000 | 120000;
+    effectiveDate: string;
+  }>;
 }
 
 export interface ActiveChoice {

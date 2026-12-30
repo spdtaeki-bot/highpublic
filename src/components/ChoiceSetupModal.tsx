@@ -3,11 +3,13 @@ import { motion, AnimatePresence } from "motion/react";
 import { Plus, Clock, Store, Users, Check, Sparkles, X } from "lucide-react";
 import { format } from "date-fns";
 import { formatStaffNameComponents, cn } from "../lib/utils";
+import { HopperTcMarker } from "./HopperTcMarker";
 
 interface ChoiceSetupModalProps {
   isOpen: boolean;
   onClose: () => void;
   staffNames: string[];
+  highHopperTcNames?: Iterable<string>;
   establishments: (string | { name: string })[];
   onConfirm: (establishmentName: string, choiceTime: string) => void | Promise<void>;
 }
@@ -16,9 +18,11 @@ export function ChoiceSetupModal({
   isOpen,
   onClose,
   staffNames,
+  highHopperTcNames,
   establishments,
   onConfirm,
 }: ChoiceSetupModalProps) {
+  const highHopperNames = new Set(highHopperTcNames || []);
   const [establishmentName, setEstablishmentName] = useState("");
   const [choiceTime, setChoiceTime] = useState(() => format(new Date(), "HH:mm"));
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -170,6 +174,7 @@ export function ChoiceSetupModal({
                     className="flex items-center gap-1 bg-white border border-purple-200/80 text-stone-800 px-2 py-1 rounded-xl text-xs font-black shadow-2xs"
                   >
                     <span>{main4}</span>
+                    <HopperTcMarker show={highHopperNames.has(name)} />
                     {affiliation && (
                       <span
                         className={cn(
