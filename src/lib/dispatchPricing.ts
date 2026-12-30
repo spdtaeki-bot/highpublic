@@ -1,4 +1,9 @@
-import { SYSTEM_RATES, type SystemType } from "../types";
+import {
+  SYSTEM_RATES,
+  type HopperTcRate,
+  type HopperTcRateChange,
+  type SystemType,
+} from "../types";
 
 /**
  * 커피(TABLE) 새 단가·사무실 수수료가 적용되는 첫 영업일.
@@ -22,6 +27,17 @@ export const LEGACY_HOPPER_HOURLY_RATE = 100000;
 
 /** 2026-12-21부터 하퍼 정타임 청구 단가. 반타임은 이 금액의 절반이다. */
 export const HOPPER_HOURLY_RATE = 110000;
+
+/**
+ * 하퍼 직원별 12만 단가를 고를 수 있는 첫 영업일.
+ * 이 날짜보다 앞선 하퍼 기록은 직원 설정과 관계없이 기존 날짜 단가를 쓴다.
+ */
+export const HOPPER_TIER_START_DATE = "2026-12-28";
+
+/** 지정된 하퍼 직원의 정타임 청구 단가. 반타임은 이 금액의 절반이다. */
+export const HOPPER_HIGH_HOURLY_RATE = 120000;
+
+export type { HopperTcRate, HopperTcRateChange };
 
 /**
  * 퍼블릭(PUBLIC) 새 TC·출근비·운영비가 적용되는 첫 영업일.
@@ -94,6 +110,8 @@ export type DispatchPricingRecord = {
   commission?: number;
   totalAmount?: number;
   staffPayment?: number;
+  staffId?: string;
+  hopperTcRateHistory?: HopperTcRateChange[];
 };
 
 export type DispatchMoney = {
@@ -129,11 +147,58 @@ export function usesNewHopperPricing(
   );
 }
 
+export function isHopperTcRate(value: unknown): value is HopperTcRate {
+  return value === HOPPER_HOURLY_RATE || value === HOPPER_HIGH_HOURLY_RATE;
+}
+
+export function normalizeHopperTcRateHistory(
+  value: unknown,
+): HopperTcRateChange[] {
+  if (!Array.isArray(value)) return [];
+  const changes: HopperTcRateChange[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const rate = (entry as { rate?: unknown }).rate;
+    const effectiveDate = (entry as { effectiveDate?: unknown }).effectiveDate;
+    if (!isHopperTcRate(rate)) continue;
+    if (typeof effectiveDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(effectiveDate)) {
+      continue;
+    }
+    changes.push({
+      rate,
+      effectiveDate:
+        effectiveDate < HOPPER_TIER_START_DATE
+          ? HOPPER_TIER_START_DATE
+          : effectiveDate,
+    });
+  }
+  return changes.sort((a, b) => a.effectiveDate.localeCompare(b.effectiveDate));
+}
+
+/** 해당 영업일에 적용되는 직원별 하퍼 단가. 이력이 없으면 110000. */
+export function resolveHopperTierRate(
+  date: string | undefined,
+  history: unknown,
+): HopperTcRate {
+  if (typeof date !== "string" || date < HOPPER_TIER_START_DATE) {
+    return HOPPER_HOURLY_RATE;
+  }
+  let rate: HopperTcRate = HOPPER_HOURLY_RATE;
+  for (const change of normalizeHopperTcRateHistory(history)) {
+    if (change.effectiveDate <= date) rate = change.rate;
+  }
+  return rate;
+}
+
 /** 하퍼 청구 단가. 반타임(0.5T)은 별도 상수가 아니라 이 단가에 시간을 곱한다. */
-export function hopperHourlyRate(date: string | undefined): number {
-  return usesNewHopperPricing(date, "HOPPER")
-    ? HOPPER_HOURLY_RATE
-    : LEGACY_HOPPER_HOURLY_RATE;
+export function hopperHourlyRate(
+  date: string | undefined,
+  history?: unknown,
+): number {
+  if (!usesNewHopperPricing(date, "HOPPER")) {
+    return LEGACY_HOPPER_HOURLY_RATE;
+  }
+  return resolveHopperTierRate(date, history);
 }
 
 export function usesNewPublicPricing(
@@ -408,7 +473,7 @@ export function calculateLegacyDispatchMoney(
   } else {
     const rate =
       data.systemType === "HOPPER"
-        ? hopperHourlyRate(data.date)
+        ? hopperHourlyRate(data.date, data.hopperTcRateHistory)
         : data.systemType === "PUBLIC"
           ? publicHourlyRate(data.date)
           : SYSTEM_RATES[data.systemType];

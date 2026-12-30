@@ -3,11 +3,14 @@ import { motion, AnimatePresence } from "motion/react";
 import { Plus, Clock, Store, Users, Check, Sparkles, X } from "lucide-react";
 import { format } from "date-fns";
 import { formatStaffNameComponents, cn } from "../lib/utils";
+import type { Staff } from "../types";
+import { findStaffByName, HopperTcRateMark } from "./HopperTcRateMark";
 
 interface ChoiceSetupModalProps {
   isOpen: boolean;
   onClose: () => void;
   staffNames: string[];
+  staffList?: Staff[];
   establishments: (string | { name: string })[];
   onConfirm: (establishmentName: string, choiceTime: string) => void | Promise<void>;
 }
@@ -16,6 +19,7 @@ export function ChoiceSetupModal({
   isOpen,
   onClose,
   staffNames,
+  staffList,
   establishments,
   onConfirm,
 }: ChoiceSetupModalProps) {
@@ -180,6 +184,7 @@ export function ChoiceSetupModal({
                         {affiliation}
                       </span>
                     )}
+                    <HopperTcRateMark staff={findStaffByName(staffList, name)} />
                   </div>
                 );
               })}
